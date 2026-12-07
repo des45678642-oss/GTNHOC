@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# DFPWM 音訊分段檔是二進位資料，不能做換行轉換
+*.dfpwm binary
