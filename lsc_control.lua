@@ -10,7 +10,9 @@ local serialization = require("serialization")
 
 local gt   = component.gt_machine
 local rs   = component.redstone
-local tape = component.tape_drive
+local function getTape()
+  if component.isAvailable("tape_drive") then return component.tape_drive end
+end
 
 local ON_BELOW   = 60
 local OFF_ABOVE  = 80
@@ -26,6 +28,8 @@ local TAIL          = 2048    -- 距離曲尾這麼多位元組就視為播完
 --------------------------------------------------------------------------------
 -- 磁帶
 --------------------------------------------------------------------------------
+local tape
+
 local function absSeek(pos)
   tape.seek(pos - tape.getPosition())
 end
@@ -49,7 +53,7 @@ end
 local track  -- { name, start, len }
 
 local function findTrack()
-  if not tape.isReady() then return nil end
+  if not tape or not tape.isReady() then return nil end
   local tracks = readIndex()
   if not tracks then return nil end
   for _, t in ipairs(tracks) do
@@ -59,11 +63,11 @@ local function findTrack()
 end
 
 local function startMusic()
+  tape = getTape()
+  track = nil
+  if not tape then return end
   track = findTrack()
-  if not track then
-    print("找不到磁帶或曲目: " .. TRACK_NAME)
-    return
-  end
+  if not track then return end
   tape.stop()
   pcall(tape.setVolume, VOLUME)
   absSeek(track.start)
@@ -71,8 +75,8 @@ local function startMusic()
 end
 
 local function stopMusic()
-  if tape.isReady() then tape.stop() end
   track = nil
+  if tape then tape.stop() end
 end
 
 local function musicTick()
@@ -105,7 +109,10 @@ end
 --------------------------------------------------------------------------------
 local on = false
 rs.setOutput(OUT_SIDE, 0)
-if tape.isReady() then tape.stop() end
+pcall(function()
+  tape = getTape()
+  if tape then tape.stop() end
+end)
 
 while true do
   local pct = getUsedPercent()
@@ -113,13 +120,15 @@ while true do
     if not on and pct < ON_BELOW then
       on = true
       rs.setOutput(OUT_SIDE, 15)
-      startMusic()
+      pcall(startMusic)
     elseif on and pct > OFF_ABOVE then
       on = false
       rs.setOutput(OUT_SIDE, 0)
-      stopMusic()
+      pcall(stopMusic)
     end
-    if on then musicTick() end
+    if on then
+      if not pcall(musicTick) then track = nil end
+    end
     print(string.format("used: %.2f%%  redstone: %s  music: %s",
       pct, on and "ON" or "OFF", track and "playing" or "-"))
   else
