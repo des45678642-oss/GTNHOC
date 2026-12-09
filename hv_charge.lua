@@ -6,7 +6,7 @@ local component = require("component")
 local sides     = require("sides")
 local tp        = component.transposer
 
-local MAX_CHARGE = 1600000   -- HV 电池容量
+local MAX_CHARGE = 1600000   -- 物品無 maxCharge 時的預設值
 local INTERVAL   = 1         -- 轮询秒数
 
 local function findSide(keyword)
@@ -31,12 +31,17 @@ assert(SRC,  "找不到 tile.babyChest")
 assert(MACH, "找不到 gt_blockmachines")
 assert(DST,  "找不到 tile.chest")
 
+-- 以物品自帶的 maxCharge 判定（沒有則退回 MAX_CHARGE）
+local function limit(stack)
+    return stack.maxCharge or MAX_CHARGE
+end
+
 local function isFull(stack)
-    return (stack.charge or 0) >= MAX_CHARGE
+    return stack.charge ~= nil and stack.charge >= limit(stack)
 end
 
 local function needsCharge(stack)
-    return stack.charge ~= nil and stack.charge < MAX_CHARGE
+    return stack.charge ~= nil and stack.charge < limit(stack)
 end
 
 local function step()
