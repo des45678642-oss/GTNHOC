@@ -20,7 +20,7 @@ local unicode       = require("unicode")
 local ON_BELOW   = 60
 local OFF_ABOVE  = 80
 local TRACK_NAME = "INMU KING"
-local DEFAULT_SIDE = "west"
+local DEFAULT_SIDE = "top"
 
 local INDEX_RESERVE = 8192
 local INDEX_MAGIC   = "TPIX"
