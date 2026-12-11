@@ -3,7 +3,8 @@
 --   啟動時先詢問紅石輸出方向（預設 west）
 --   used_capacity < ON_BELOW  -> 紅石輸出 + 自動播放 TRACK_NAME（單曲循環）
 --   used_capacity > OFF_ABOVE -> 紅石關閉 + 停止播放
--- 輸出前會先記住該面原本的紅石強度，停止輸出（或離開程式）時恢復。
+-- 自動播放前會先記住播放器狀態（曲目、位置、播放/暫停/停止、模式），
+-- 電量恢復、停止輸出時還原。
 -- 沒有磁帶 / 沒有該曲目 / 沒有磁帶機時，電量控制照常，不顯示任何錯誤。
 -- 磁帶目錄格式同 tape.lua：開頭 "TPIX" + 5 位數長度 + serialization 表
 --------------------------------------------------------------------------------
@@ -115,7 +116,7 @@ local function run()
   local cur, sel, scroll = nil, 1, 0
   local mode, state, ready = 1, "stopped", false
   local lscOn = false
-  local savedOut = 0   -- 開啟前該面原本的紅石輸出
+  local saved = nil    -- 自動播放前的播放器狀態
   local lastLsc = 0
 
   local LIST_TOP = 6
@@ -146,6 +147,10 @@ local function run()
     if not (tape and ready) then return end
     for i, t in ipairs(tracks) do
       if norm(t.name) == norm(TRACK_NAME) then
+        if not saved then
+          saved = { state = state, cur = cur, sel = sel, mode = mode,
+                    pos = tape.getPosition() }
+        end
         mode = 2
         playTrack(i)
         return
@@ -153,10 +158,22 @@ local function run()
     end
   end
 
+  -- 還原自動播放前的播放器狀態
   local function autoStop()
-    if tape and ready then
-      tape.stop()
-      state, cur = "stopped", nil
+    if not (tape and ready and saved) then saved = nil return end
+    local s = saved
+    saved = nil
+    tape.stop()
+    mode, sel = s.mode, s.sel
+    if s.state == "playing" and s.cur then
+      cur, state = s.cur, "playing"
+      absSeek(tape, s.pos)
+      tape.play()
+    elseif s.state == "paused" and s.cur then
+      cur, state = s.cur, "paused"
+      absSeek(tape, s.pos)
+    else
+      cur, state = nil, "stopped"
     end
   end
 
@@ -173,6 +190,7 @@ local function run()
       ready, label = true, l
       tracks = loadTracks(tape, label)
       sel, scroll, cur, state = 1, 0, nil, "stopped"
+      saved = nil
       if lscOn then autoPlay() end
     elseif state == "playing" and cur then
       local t = tracks[cur]
@@ -189,12 +207,11 @@ local function run()
     if not pct then return end
     if not lscOn and pct < ON_BELOW then
       lscOn = true
-      savedOut = rs.getOutput(OUT_SIDE) or 0
       rs.setOutput(OUT_SIDE, 15)
       pcall(autoPlay)
     elseif lscOn and pct > OFF_ABOVE then
       lscOn = false
-      rs.setOutput(OUT_SIDE, savedOut)
+      rs.setOutput(OUT_SIDE, 0)
       pcall(autoStop)
     end
   end
@@ -307,7 +324,7 @@ local function run()
   term.setCursorBlink(false)
   local ok, err = pcall(loop)
   if tape then pcall(tape.stop) end
-  if lscOn then rs.setOutput(OUT_SIDE, savedOut) end
+  if lscOn then rs.setOutput(OUT_SIDE, 0) end
   gpu.setForeground(0xFFFFFF)
   gpu.setBackground(0x000000)
   term.clear()
