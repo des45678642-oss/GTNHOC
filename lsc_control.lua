@@ -119,11 +119,15 @@ local function run()
   local lscOn = false
   local saved = nil    -- 自動播放前的播放器狀態
   local lastLsc = 0
+  local bag = {}       -- 洗牌式隨機：這一輪還沒播過的曲目
 
   local LIST_TOP = 6
 
   local function playTrack(i)
     cur, sel = i, i
+    for k = #bag, 1, -1 do          -- 手動或任何方式播過的，這一輪不再重複
+      if bag[k] == i then table.remove(bag, k) end
+    end
     tape.stop()
     absSeek(tape, tracks[i].start)
     tape.play()
@@ -135,11 +139,17 @@ local function run()
       playTrack(cur)
     elseif mode == 4 then
       local n = #tracks
-      local i = cur
-      if n > 1 then
-        repeat i = math.random(n) until i ~= cur
+      if #bag == 0 then
+        for k = 1, n do bag[k] = k end
+        for k = n, 2, -1 do            -- Fisher-Yates 洗牌
+          local j = math.random(k)
+          bag[k], bag[j] = bag[j], bag[k]
+        end
+        if n > 1 and bag[#bag] == cur then   -- 下一首（取尾端）不要和剛播完的相同
+          bag[#bag], bag[1] = bag[1], bag[#bag]
+        end
       end
-      playTrack(i)
+      playTrack(table.remove(bag))
     elseif cur < #tracks then
       playTrack(cur + 1)
     elseif mode == 1 then
@@ -198,7 +208,7 @@ local function run()
       ready, label = true, l
       tracks = loadTracks(tape, label)
       sel, scroll, cur, state = 1, 0, nil, "stopped"
-      saved = nil
+      saved, bag = nil, {}
       if lscOn then autoPlay() end
     elseif state == "playing" and cur then
       local t = tracks[cur]
@@ -301,9 +311,11 @@ local function run()
       playTrack(((cur or sel) - 2) % #tracks + 1)
     elseif code == k.l then
       mode = mode % #MODES + 1
+      bag = {}
     elseif code == k.r then
       tracks = loadTracks(tape, label)
       if sel > #tracks then sel = #tracks end
+      bag = {}
     elseif (code == k.left or code == k.right) and cur then
       local t = tracks[cur]
       local target = tape.getPosition() + (code == k.right and 1 or -1) * 5 * BYTES_PER_SEC
