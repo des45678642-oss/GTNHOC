@@ -46,6 +46,7 @@ local function askSide()
 end
 
 local OUT_SIDE = askSide()
+math.randomseed(math.floor(computer.uptime() * 1000) + os.time())
 
 --------------------------------------------------------------------------------
 -- LSC / 紅石
@@ -111,7 +112,7 @@ local function run()
   local gpu = component.gpu
   local tape = getTape()
 
-  local MODES = { "循環全部", "單曲循環", "播完即停" }
+  local MODES = { "循環全部", "單曲循環", "播完即停", "隨機播放" }
   local tracks, label = {}, ""
   local cur, sel, scroll = nil, 1, 0
   local mode, state, ready = 1, "stopped", false
@@ -132,6 +133,13 @@ local function run()
   local function advance()
     if mode == 2 then
       playTrack(cur)
+    elseif mode == 4 then
+      local n = #tracks
+      local i = cur
+      if n > 1 then
+        repeat i = math.random(n) until i ~= cur
+      end
+      playTrack(i)
     elseif cur < #tracks then
       playTrack(cur + 1)
     elseif mode == 1 then
