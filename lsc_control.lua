@@ -3,6 +3,7 @@
 --   啟動時先詢問紅石輸出方向（預設 west）
 --   used_capacity < ON_BELOW  -> 紅石輸出 + 自動播放 TRACK_NAME（單曲循環）
 --   used_capacity > OFF_ABOVE -> 紅石關閉 + 停止播放
+-- 輸出前會先記住該面原本的紅石強度，停止輸出（或離開程式）時恢復。
 -- 沒有磁帶 / 沒有該曲目 / 沒有磁帶機時，電量控制照常，不顯示任何錯誤。
 -- 磁帶目錄格式同 tape.lua：開頭 "TPIX" + 5 位數長度 + serialization 表
 --------------------------------------------------------------------------------
@@ -114,6 +115,7 @@ local function run()
   local cur, sel, scroll = nil, 1, 0
   local mode, state, ready = 1, "stopped", false
   local lscOn = false
+  local savedOut = 0   -- 開啟前該面原本的紅石輸出
   local lastLsc = 0
 
   local LIST_TOP = 6
@@ -187,11 +189,12 @@ local function run()
     if not pct then return end
     if not lscOn and pct < ON_BELOW then
       lscOn = true
+      savedOut = rs.getOutput(OUT_SIDE) or 0
       rs.setOutput(OUT_SIDE, 15)
       pcall(autoPlay)
     elseif lscOn and pct > OFF_ABOVE then
       lscOn = false
-      rs.setOutput(OUT_SIDE, 0)
+      rs.setOutput(OUT_SIDE, savedOut)
       pcall(autoStop)
     end
   end
@@ -300,12 +303,11 @@ local function run()
     end
   end
 
-  rs.setOutput(OUT_SIDE, 0)
   term.clear()
   term.setCursorBlink(false)
   local ok, err = pcall(loop)
   if tape then pcall(tape.stop) end
-  rs.setOutput(OUT_SIDE, 0)
+  if lscOn then rs.setOutput(OUT_SIDE, savedOut) end
   gpu.setForeground(0xFFFFFF)
   gpu.setBackground(0x000000)
   term.clear()
