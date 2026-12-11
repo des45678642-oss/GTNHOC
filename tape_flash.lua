@@ -5,8 +5,9 @@
 --   wget -f https://raw.githubusercontent.com/des45678642-oss/GTNHOC/refs/heads/claude/adoring-newton-kq2zdm/tape_flash.lua tape_flash.lua
 --
 -- 用法：
---   tape_flash <歌曲資料夾> [--new] [--base=網址]
+--   tape_flash <歌曲資料夾> [--new] [--replace] [--base=網址]
 --   例：tape_flash INMU_KING
+--   --replace：磁帶上已有同名歌曲時先移除舊的再燒錄
 --
 -- 歌曲被切成 64KB 的小段放在倉庫的 songs/<資料夾>/ 裡。這支程式一次只下載
 -- 一段、寫進磁帶、立刻刪掉，所以硬碟只需要 64KB 空閒空間。
@@ -70,6 +71,28 @@ local function fetch(url, expectSize)
   return false, lastErr
 end
 
+-- 移除第 i 首：把後面的歌往前搬（一次只讀 8KB，不需要硬碟），再更新索引
+local function removeTrack(tape, tracks, i)
+  local gone = tracks[i]
+  local from = gone.start + gone.len
+  local last = tracks[#tracks]
+  local endPos = last.start + last.len
+  tape.stop()
+  local pos = from
+  while pos < endPos do
+    local n = math.min(CHUNK, endPos - pos)
+    absSeek(tape, pos)
+    local data = tape.read(n)
+    if not data or #data ~= n then error("讀取磁帶失敗，位置 " .. pos) end
+    absSeek(tape, gone.start + (pos - from))
+    tape.write(data)
+    pos = pos + n
+  end
+  for j = i + 1, #tracks do tracks[j].start = tracks[j].start - gone.len end
+  table.remove(tracks, i)
+  writeIndex(tape, tracks)
+end
+
 local function fmtTime(bytes)
   local s = math.floor(bytes / 4096)
   return string.format("%d:%02d", math.floor(s / 60), s % 60)
@@ -79,7 +102,7 @@ local function main(...)
   local args, opts = shell.parse(...)
   local song = args[1]
   if not song then
-    print("用法：tape_flash <歌曲資料夾> [--new] [--base=網址]")
+    print("用法：tape_flash <歌曲資料夾> [--new] [--replace] [--base=網址]")
     print("例：tape_flash INMU_KING")
     return
   end
@@ -105,9 +128,14 @@ local function main(...)
   filesystem.remove(TMP_PATH)
 
   local tracks = (not opts.new and readIndex(tape)) or {}
-  for _, t in ipairs(tracks) do
+  for i, t in ipairs(tracks) do
     if t.name == manifest.name then
-      error("磁帶上已經有「" .. manifest.name .. "」。要整捲重寫請加 --new。")
+      if not opts.replace then
+        error("磁帶上已經有「" .. manifest.name .. "」。要覆蓋請加 --replace，整捲重寫請加 --new。")
+      end
+      print("移除舊的「" .. manifest.name .. "」…")
+      removeTrack(tape, tracks, i)
+      break
     end
   end
   local last = tracks[#tracks]

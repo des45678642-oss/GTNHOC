@@ -7,6 +7,10 @@
 --       曲名用中文檔名，空白磁帶的標籤也用第一首的檔名
 --   tape write <檔案.dfpwm> [--name=曲名] [--label=磁帶名] [--new]
 --       把一首歌接在磁帶最後面（--new 表示清掉索引，從頭開始寫）
+--   tape write ... --replace
+--       磁帶上已有同名歌曲時，移除舊的再寫入（不加會報錯）
+--   tape remove [編號或曲名]
+--       移除一首歌，後面的歌會往前搬移（不需要硬碟空間）
 --   tape play
 --       開啟點唱機介面
 --
@@ -72,6 +76,28 @@ local function fmtTime(bytes)
   return string.format("%d:%02d", math.floor(s / 60), s % 60)
 end
 
+-- 移除第 i 首：把後面的歌往前搬（一次只讀 8KB，不需要硬碟），再更新索引
+local function removeTrack(tape, tracks, i)
+  local gone = tracks[i]
+  local from = gone.start + gone.len
+  local last = tracks[#tracks]
+  local endPos = last.start + last.len
+  tape.stop()
+  local pos = from
+  while pos < endPos do
+    local n = math.min(CHUNK, endPos - pos)
+    absSeek(tape, pos)
+    local data = tape.read(n)
+    if not data or #data ~= n then error("讀取磁帶失敗，位置 " .. pos) end
+    absSeek(tape, gone.start + (pos - from))
+    tape.write(data)
+    pos = pos + n
+  end
+  for j = i + 1, #tracks do tracks[j].start = tracks[j].start - gone.len end
+  table.remove(tracks, i)
+  writeIndex(tape, tracks)
+end
+
 --------------------------------------------------------------------------------
 -- 寫入
 --------------------------------------------------------------------------------
@@ -95,6 +121,16 @@ local function write(path, opts)
   end
 
   local tracks = (not opts.new and readIndex(tape)) or {}
+  for i, t in ipairs(tracks) do
+    if t.name == name then
+      if not opts.replace then
+        f:close()
+        error("磁帶上已經有「" .. name .. "」。要覆蓋請加 --replace。")
+      end
+      removeTrack(tape, tracks, i)
+      break
+    end
+  end
   local last = tracks[#tracks]
   local start = last and (last.start + last.len) or INDEX_RESERVE
 
@@ -218,8 +254,45 @@ local function pickAndWrite(opts)
     write(dir .. "/" .. files[i], {
       label = opts.label,
       new = startNew and n == 1,    -- 只有第一首清索引，後面的接著寫
+      replace = opts.replace,
     })
   end
+end
+
+--------------------------------------------------------------------------------
+-- 移除一首歌
+--------------------------------------------------------------------------------
+local function remove(which)
+  local tape = getTape()
+  if not tape.isReady() then error("磁帶機裡沒有磁帶。") end
+  local tracks = readIndex(tape)
+  if not tracks or #tracks == 0 then print("磁帶上沒有歌曲索引。") return end
+
+  if not which then
+    for i, t in ipairs(tracks) do
+      print(string.format("%3d. %s  (%s)", i, t.name, fmtTime(t.len)))
+    end
+    io.write("要移除哪一首？（編號，Enter 取消）：")
+    which = io.read()
+    if not which or which == "" then print("已取消。") return end
+  end
+
+  local i = tonumber(which)
+  if not i then
+    for j, t in ipairs(tracks) do
+      if t.name == which then i = j end
+    end
+  end
+  if not i or not tracks[i] then error("找不到：" .. tostring(which)) end
+
+  local name = tracks[i].name
+  io.write(string.format("確定移除「%s」？後面的歌會往前搬移。[y/N]：", name))
+  if (io.read() or ""):lower():sub(1, 1) ~= "y" then print("已取消。") return end
+
+  removeTrack(tape, tracks, i)
+  local last = tracks[#tracks]
+  local used = last and (last.start + last.len) or INDEX_RESERVE
+  print(string.format("已移除「%s」，磁帶剩餘 %s。", name, fmtTime(tape.getSize() - used)))
 end
 
 --------------------------------------------------------------------------------
@@ -413,11 +486,15 @@ if cmd == "write" and args[2] then
   write(args[2], opts)
 elseif cmd == "write" then
   pickAndWrite(opts)
+elseif cmd == "remove" then
+  remove(args[2])
 elseif cmd == "play" then
   play()
 else
   print("用法：")
   print("  tape write                       搜尋 " .. DFPWM_DIR .. " 並選擇後寫入（--dir=資料夾）")
   print("  tape write <檔案.dfpwm> [--name=曲名] [--label=磁帶名] [--new]")
+  print("  tape write ... --replace         同名的歌覆蓋舊的")
+  print("  tape remove [編號或曲名]         移除一首歌")
   print("  tape play")
 end
