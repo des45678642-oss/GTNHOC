@@ -1,5 +1,5 @@
 return {
-  name = "a",
+  name = "TurnTheLightOff",
   total = 738626,
   parts = {
     { "001.dfpwm", 65536 },
