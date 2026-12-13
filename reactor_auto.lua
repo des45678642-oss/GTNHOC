@@ -581,8 +581,27 @@ local function markerCheck(u, free, st)
       hits[#hits + 1] = addr
     end
   end
-  if #hits == 1 then return hits[1] end
-  return nil, "無法判斷 (有 " .. #hits .. " 個適配器出現變化)"
+  if #hits >= 1 then return hits[1] end      -- 多個適配器同時看到 = 接在同一座反應爐上，取第一個即可
+  return nil, "沒有任何適配器看到放入的冷卻單元"
+end
+
+-- 預填充：依排布把燃料棒與冷卻單元從備品箱補滿 (只換缺的 / 不對的 / 太熱的格子)
+-- 回傳 成功與否, 訊息
+local function prefill(u)
+  local tp = getProxy(u.tp)
+  if not tp then return false, "轉運器離線" end
+  if u.supply == nil or u.output == nil then return false, "請先設定備品箱與回收箱" end
+  if u.rs then
+    local rs = getProxy(u.rs)
+    if rs then pcall(rs.setOutput, u.rsSide or DEFAULT_RS_SIDE, 0) end   -- 填充時確保反應爐關閉
+  end
+  local items = readInventory(tp, u.side, SLOTS)
+  local urgent = analyze(items)
+  if #urgent == 0 then return true, "排布已經完整，不需要補充" end
+  local R = { tp = tp, u = u, name = "預填充" }
+  local ok, why = replaceSlots(R, urgent, {}, items)
+  if not ok then return false, tostring(why) end
+  return true, "已補充 " .. #urgent .. " 格"
 end
 
 -- 全自動標記：反應爐裡沒有冷卻單元可比對時，自己從備品箱拿一顆放進空格，
@@ -934,6 +953,15 @@ local function setupUI(cfg)
         if not getProxy(u.rs) then msg({ "這個紅石端口目前離線。" }) return end
         setTest(not testOn)
       end)
+      put(3, 17, "依排布從備品箱預填充燃料棒與冷卻單元 (只補缺的)：", COL.dim)
+      button(W - 17, 17, 14, 1, "[ 預填充 ]", COL.btn, function()
+        if u.supply == nil or u.output == nil then msg({ "請先設定備品箱與回收箱。" }) return end
+        if not confirm({ "將依排布補滿這座反應爐的燃料棒與冷卻單元。",
+                         "會先把反應爐的紅石輸出關閉。", "備品箱需要足夠的新燃料棒與新冷卻單元。" }, "預填充") then return end
+        if testOn then setTest(false) end
+        local ok, info = prefill(u)
+        msg({ (ok and "完成：" or "失敗：") .. info }, "預填充")
+      end)
       button(3, H - 2, 12, 1, "[ 返回 ]", COL.warn, function() return "back" end)
     end)
     if testOn then setTest(false) end
@@ -1059,12 +1087,15 @@ local function setupText(cfg)
       local u = n and cfg.units[n]
       if u then
         while true do
-          print(string.format("\n[%s] 1) 配對適配器(%s) 2) 紅石端口(%s 面 %s) 3) 容器面(%s/%s) b) 返回",
+          print(string.format("\n[%s] 1) 配對適配器(%s) 2) 紅石端口(%s 面 %s) 3) 容器面(%s/%s) 4) 預填充 b) 返回",
             unitName(cfg, n), short(u.adapter), short(u.rs), sideName(u.rsSide), sideName(u.supply), sideName(u.output)))
           local k = ask("> ")
           if k == nil or k == "b" then break end
           if k == "1" then pairAdapterText(u)
           elseif k == "2" then chooseRedstoneText(u)
+          elseif k == "4" then
+            local ok, info = prefill(u)
+            print((ok and "完成：" or "失敗：") .. info)
           elseif k == "3" then
             local s = parseSide(ask("備品箱面 (0下 1上 2北 3南 4西 5東) > "), nil)
             local o = parseSide(ask("回收箱面 > "), nil)
