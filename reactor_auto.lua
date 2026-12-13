@@ -33,6 +33,11 @@ local MAX_WAIT    = 5    -- 兩次庫存檢查最長間隔 (秒)
 local MIN_WAIT    = 0.3  -- 兩次庫存檢查最短間隔 (秒)
 local RETRY_WAIT  = 10   -- 缺備品 / 回收箱滿 / 讀取失敗時，幾秒後再試
 local FRESH_BELOW = 70   -- 備品箱內冷卻單元 damage 低於此值才算可用
+-- LSC 電量控制 (讀 gt_machine 的 used_capacity，單位 %)
+local NUKE_ON_BELOW  = 70    -- 電量低於此值才允許核電 (反應爐) 運轉
+local GAS_ON_BELOW   = 60    -- 電量低於此值才啟動燃氣渦輪 (並播放磁帶)
+local LSC_OFF_ABOVE  = 80    -- 電量高於此值，核電與燃氣都停止 (避免來回開關)
+local TRACK_NAME     = "INMU KING"   -- 燃氣啟動時播放的磁帶曲目
 local DISCOVER_EVERY = 30  -- 運轉中每幾秒搜尋一次新轉運器 / 紅石端口
 
 -- 燃料每秒熱量、冷卻單元熱容 (取自原腳本)
@@ -97,6 +102,7 @@ local function fuelLabel(fuel) return (tostring(fuel):gsub("^gregtech:gt%.rod", 
 
 -- ---------- 小工具 ----------
 local LOGS, GUI = {}, false
+local LSC = { nukeOk = true, gasOn = false }   -- 電量控制狀態 (pct 為最近讀到的電量 %)
 local function log(fmt, ...)
   local line = string.format("[%7.1f] ", computer.uptime()) .. string.format(fmt, ...)
   LOGS[#LOGS + 1] = line
@@ -133,10 +139,11 @@ local function loadCfg()
     if type(t) == "table" then
       t.units = t.units or {}
       t.redstones = t.redstones or {}
+      t.gas = t.gas or {}
       return t
     end
   end
-  return { units = {}, redstones = {} }
+  return { units = {}, redstones = {}, gas = {} }
 end
 
 local function saveCfg(cfg)
@@ -264,6 +271,9 @@ end
 local function usedBy(cfg, field, addr, except)
   for _, u in ipairs(cfg.units) do
     if u ~= except and u[field] == addr then return u end
+  end
+  if field == "rs" and cfg.gas and cfg.gas ~= except and cfg.gas.rs == addr then
+    return { name = "燃氣渦輪" }
   end
   return nil
 end
@@ -402,11 +412,11 @@ local function step(R, now)
     return
   end
 
-  if not R.enabled then                            -- 預設停止：不輸出紅石、不換料
+  if not R.enabled or not LSC.nukeOk then          -- 預設停止 / 電量足夠時待機：不輸出紅石、不換料
     setOut(R, false)
     R.replacing, R.stopAt, R.blocked = false, nil, nil
     R.invNext = math.max(R.invNext, now + 1)
-    setState(R, "已停止")
+    setState(R, R.enabled and "待機 (電量足夠)" or "已停止")
     return
   end
 
@@ -921,6 +931,59 @@ local function setupUI(cfg)
     end)
   end
 
+  -- ---------- 燃氣渦輪 / LSC ----------
+  local function gasPage()
+    local g = cfg.gas
+    local side = g.rsSide or sides.west
+    local page, testOn = 1, false
+    local function setTest(on)
+      local pr = getProxy(g.rs)
+      if pr then pcall(pr.setOutput, g.rsSide or side, on and 15 or 0) end
+      testOn = on
+    end
+    loop(function()
+      newScreen("燃氣渦輪 / LSC 設定")
+      local hasLsc = component.isAvailable("gt_machine")
+      put(3, 3, hasLsc and "LSC (gt_machine)：已偵測到" or "LSC (gt_machine)：未偵測到，電量控制不會作用",
+        hasLsc and COL.ok or COL.bad)
+      put(3, 4, string.format("核電電量 <%d%% 才運轉；燃氣電量 <%d%% 啟動並播放磁帶；>%d%% 全部停止",
+        NUKE_ON_BELOW, GAS_ON_BELOW, LSC_OFF_ABOVE), COL.dim)
+      put(3, 6, "燃氣紅石：" .. (g.rs and (short(g.rs) .. " 的 " .. sideName(g.rsSide) .. " 面") or "(未選擇)"))
+      put(3, 8, "輸出面：")
+      for sd = 0, 5 do
+        button(13 + sd * 8, 8, 7, 1, SIDE_SHORT[sd], sd == side and COL.ok or COL.btn, function() side = sd end)
+      end
+      put(3, 10, "搜尋到的紅石端口 (點選即指派給燃氣渦輪)：", COL.dim)
+      local list, online = redstoneList(cfg)
+      local per, pages = paging(#list, 11, H - 3, 2)
+      page = clamp(page, 1, pages)
+      for k = 1, per do
+        local addr = list[(page - 1) * per + k]
+        if addr then
+          local owner = usedBy(cfg, "rs", addr, g)
+          local label = string.format("%s %s%s", short(addr), online[addr] and "" or "(離線) ",
+            owner and ("— 已被 " .. (owner.name or owner.id) .. " 使用") or "")
+          button(3, 11 + (k - 1) * 2, W - 4, 1, label, owner and COL.dim or COL.btn, function()
+            if testOn then setTest(false) end
+            g.rs, g.rsSide = addr, side
+          end)
+        end
+      end
+      button(3, H - 2, 14, 1, testOn and "[ 關閉輸出 ]" or "[ 開啟輸出 ]", testOn and COL.bad or COL.btn, function()
+        if not g.rs then msg({ "請先選擇紅石端口。" }) return end
+        g.rsSide = side
+        setTest(not testOn)
+      end)
+      button(19, H - 2, 14, 1, "[ 清除設定 ]", COL.warn, function()
+        if testOn then setTest(false) end
+        g.rs, g.rsSide = nil, nil
+      end)
+      button(35, H - 2, 10, 1, "[ 返回 ]", COL.warn, function() return "back" end)
+      pagerButtons(page, pages, function(p) page = p end)
+    end)
+    if testOn then setTest(false) end
+  end
+
   -- ---------- 單座反應爐 ----------
   local function unitPage(i)
     local u = cfg.units[i]
@@ -1012,6 +1075,7 @@ local function setupUI(cfg)
     button(37, H - 2, 16, 1, "[ 不儲存離開 ]", COL.bad, function()
       if confirm({ "確定要離開嗎？這次的變更不會儲存。" }) then return "quit" end
     end)
+    button(54, H - 2, 11, 1, "[ 燃氣 ]", COL.btn, function() gasPage() end)
     pagerButtons(page, pages, function(p) page = p end)
   end)
 end
@@ -1027,6 +1091,96 @@ local function app(openSetup)
   GUI = gui
   local list = buildRuntime(cfg)
   local running, needClear, lastSig, detail = true, true, nil, false
+
+  -- ---------- LSC 電量控制 / 燃氣渦輪 / 磁帶 ----------
+  local TP = {}                                      -- 磁帶狀態
+  local function absSeek(tape, pos) tape.seek(pos - tape.getPosition()) end
+  local function normName(str) return (tostring(str):lower():gsub("[%s_%-]+", "")) end
+  local function loadTracks(tape, label)
+    local pos = tape.getPosition()
+    absSeek(tape, 0)
+    local block = tape.read(8192) or ""
+    absSeek(tape, pos)
+    if block:sub(1, 4) == "TPIX" then
+      local len = tonumber(block:sub(5, 9))
+      local t = len and serialization.unserialize(block:sub(10, 9 + len))
+      if type(t) == "table" and #t > 0 then return t end
+    end
+    return { { name = (label ~= "" and label or "(未命名)"), start = 0, len = tape.getSize() } }
+  end
+  local function tapeTick(want)                       -- 沒有磁帶機 / 磁帶 / 曲目時什麼都不做
+    pcall(function()
+      if not component.isAvailable("tape_drive") then return end
+      local tape = component.tape_drive
+      local okR, ready = pcall(tape.isReady)
+      if not (okR and ready) then TP.tracks, TP.track, TP.playing = nil, nil, false return end
+      local label = tape.getLabel() or ""
+      if not TP.tracks or TP.label ~= label then
+        TP.label, TP.tracks, TP.track, TP.playing = label, loadTracks(tape, label), nil, false
+      end
+      if want then
+        if not TP.track then
+          for _, t in ipairs(TP.tracks) do
+            if normName(t.name) == normName(TRACK_NAME) then TP.track = t break end
+          end
+          if not TP.track then return end
+        end
+        if not TP.playing then
+          tape.stop()
+          absSeek(tape, TP.track.start)
+          tape.play()
+          TP.playing = true
+        elseif tape.getPosition() >= TP.track.start + TP.track.len - 2048 then
+          absSeek(tape, TP.track.start)              -- 單曲循環
+        end
+      elseif TP.playing then
+        tape.stop()
+        TP.playing = false
+      end
+    end)
+  end
+
+  local function readLsc()
+    if not component.isAvailable("gt_machine") then return nil, false end
+    local ok, lines = pcall(function() return component.gt_machine.getSensorInformation() end)
+    if ok and type(lines) == "table" then
+      for _, line in ipairs(lines) do
+        if tostring(line):find("used_capacity", 1, true) then
+          return tonumber(tostring(line):match("used_capacity[^%d]*([%d%.]+)%%")), true
+        end
+      end
+    end
+    return nil, true
+  end
+
+  local function setGas(on)
+    local g = cfg.gas
+    if g and g.rs then
+      local pr = getProxy(g.rs)
+      if pr then pcall(pr.setOutput, g.rsSide or sides.west, on and 15 or 0) end
+    end
+  end
+
+  local lastPower = 0
+  local function powerTick(now)
+    if now - lastPower < 1 then return end
+    lastPower = now
+    local pct, hasLsc = readLsc()
+    LSC.has = hasLsc
+    if not hasLsc then
+      LSC.pct, LSC.nukeOk = nil, true               -- 沒有 LSC：核電不受限制，燃氣關閉
+      LSC.gasOn = false
+    elseif pct then
+      LSC.pct = pct
+      local prevNuke, prevGas = LSC.nukeOk, LSC.gasOn
+      if pct < NUKE_ON_BELOW then LSC.nukeOk = true elseif pct > LSC_OFF_ABOVE then LSC.nukeOk = false end
+      if pct < GAS_ON_BELOW then LSC.gasOn = true elseif pct > LSC_OFF_ABOVE then LSC.gasOn = false end
+      if prevNuke ~= LSC.nukeOk then log("電量 %.1f%%：核電%s", pct, LSC.nukeOk and "允許運轉" or "暫停 (電量足夠)") end
+      if prevGas ~= LSC.gasOn then log("電量 %.1f%%：燃氣渦輪%s", pct, LSC.gasOn and "啟動" or "關閉") end
+    end
+    setGas(LSC.gasOn)
+    tapeTick(LSC.gasOn)
+  end
 
   local gpu, unicode, W, H
   local COL = { bg = 0x111111, head = 0x004488, btn = 0x2d5a87, ok = 0x007733, warn = 0xAA6600,
@@ -1072,7 +1226,10 @@ local function app(openSetup)
   local function enterSetup()
     stopAll()
     allOff(list)
+    pcall(setGas, false)
+    pcall(tapeTick, false)
     local ok, r = pcall(setupUI, cfg)
+    pcall(setGas, false)
     for _, u in ipairs(cfg.units) do
       local p = getProxy(u.rs)
       if p then pcall(p.setOutput, u.rsSide or DEFAULT_RS_SIDE, 0) end
@@ -1091,6 +1248,7 @@ local function app(openSetup)
       if detail then rows[#rows + 1] = string.format("%s|%s|%s", tostring(R.eu), R.info and string.format("%.0f/%.0f", R.info.fuelPct or -1, R.info.maxCool) or "-", R.info and R.info.eta and math.floor(R.info.eta - (computer.uptime() - (R.info.t or 0))) or "-") end
     end
     local sig = table.concat(rows, ";") .. "#" .. #LOGS .. "#" .. #cfg.units .. tostring(detail)
+      .. string.format("|%s|%s|%s|%s", tostring(LSC.has), LSC.pct and string.format("%.1f", LSC.pct) or "-", tostring(LSC.nukeOk), tostring(LSC.gasOn))
     if sig == lastSig and not needClear then return end
     lastSig = sig
     buttons = {}
@@ -1104,6 +1262,18 @@ local function app(openSetup)
     gpu.set(2, 1, fit("GTNH 反應爐控制  (啟動程式時預設停止，請按 [ 啟動 ])", W - 2))
     gpu.setBackground(COL.bg)
 
+    do
+      local txt, fg
+      if not LSC.has then txt, fg = "LSC：未偵測到 (gt_machine)，核電不受電量限制", COL.dim
+      else
+        txt = string.format("LSC %s   核電：%s   燃氣：%s%s", LSC.pct and string.format("%.1f%%", LSC.pct) or "--",
+          LSC.nukeOk and "允許運轉" or "暫停",
+          cfg.gas and cfg.gas.rs and (LSC.gasOn and "開" or "關") or "未設定",
+          (LSC.gasOn and TP.playing) and "  ♪" or "")
+        fg = COL.hint or COL.txt
+      end
+      put(3, 2, txt, fg, W - 3)
+    end
     for k = 1, 8 do
       local R = list[k]
       local y = 3 + (k - 1) * 2
@@ -1167,6 +1337,7 @@ local function app(openSetup)
     while running do
       local now = computer.uptime()
       local soonest = now + 1
+      pcall(powerTick, now)
       for _, R in ipairs(list) do
         local okStep, errStep = pcall(step, R, now)
         if not okStep then
@@ -1209,6 +1380,8 @@ local function app(openSetup)
     end
   end)
   allOff(list)                                      -- 無論正常結束或出錯，都先關閉所有反應爐
+  pcall(setGas, false)
+  pcall(tapeTick, false)
   GUI = false
   if gui then pcall(function() require("term").clear() end) end
   if not ok and not tostring(err):find("interrupted") then
