@@ -1,8 +1,10 @@
 -- GTNH 反應爐自動換料 + 過熱保護 (OpenOS 電腦版 v2)
 --
 -- 用法：
---   reactor_auto setup    設定介面 (配對轉運器 / 適配器 / 紅石端口 / 容器面)
---   reactor_auto          依設定運轉 (Ctrl+Alt+C 停止；運轉中按 r 解除過熱鎖定)
+--   reactor_auto    開啟控制畫面 (觸控)：各反應爐狀態 / 啟動 / 停止 / 設定
+--                   啟動程式時所有反應爐預設為「停止」，需要按 [ 啟動 ] 才會開始運轉。
+--                   [ 設定 ] 會進入設定介面 (配對轉運器 / 適配器 / 紅石端口 / 容器面 / 預填充)。
+--                   快捷鍵：s 全部啟動、x 全部停止、r 解除過熱鎖定；Ctrl+Alt+C 離開。
 --
 -- 設備：每座六倉反應爐 1 個轉運器 (自動偵測)、1 個適配器 (reactor_chamber，過熱保護)、
 --       1 個 Redstone I/O 端口 (預設朝下)；另有備品箱與回收箱 (或同一個 ME 介面)。
@@ -81,8 +83,12 @@ for slot, share in pairs(SHARE) do RATE[slot] = fuelHeat / coolantCap * share en
 if RATE[26] > 10 then error("冷卻單元熱容過小，無法承受此燃料") end
 
 -- ---------- 小工具 ----------
+local LOGS, GUI = {}, false
 local function log(fmt, ...)
-  print(string.format("[%7.1f] ", computer.uptime()) .. string.format(fmt, ...))
+  local line = string.format("[%7.1f] ", computer.uptime()) .. string.format(fmt, ...)
+  LOGS[#LOGS + 1] = line
+  if #LOGS > 40 then table.remove(LOGS, 1) end
+  if not GUI then print(line) end
 end
 local function short(addr) return addr and addr:sub(1, 8) or "-" end
 local function sideName(s) if s == nil then return "-" end return sides[s] or tostring(s) end
@@ -372,6 +378,14 @@ local function step(R, now)
     return
   end
 
+  if not R.enabled then                            -- 預設停止：不輸出紅石、不換料
+    setOut(R, false)
+    R.replacing, R.stopAt, R.blocked = false, nil, nil
+    R.invNext = math.max(R.invNext, now + 1)
+    setState(R, "已停止")
+    return
+  end
+
   -- 2. 庫存檢查 (到時間才做)
   if now >= R.invNext then
     local items = readInventory(R.tp, R.u.side, SLOTS)
@@ -421,12 +435,12 @@ local function buildRuntime(cfg)
     if not u.rs then miss[#miss + 1] = "紅石端口" end
     if u.supply == nil or u.output == nil then miss[#miss + 1] = "容器面" end
     if #miss > 0 then
-      log("%s (轉運器 %s 的 %s 面) 尚未設定完成：缺 %s，請執行 reactor_auto setup",
+      log("%s (轉運器 %s 的 %s 面) 尚未設定完成：缺 %s，請到 [ 設定 ] 完成設定",
         name, short(u.tp), sideName(u.side), table.concat(miss, "、"))
     else
       local R = { u = u, name = name, tp = getProxy(u.tp), ad = getProxy(u.adapter), rs = getProxy(u.rs) }
       if R.tp and R.ad and R.rs then
-        R.invNext, R.scram, R.replacing = 0, false, false
+        R.invNext, R.scram, R.replacing, R.enabled = 0, false, false, false
         list[#list + 1] = R
       else
         log("%s：元件離線 (轉運器=%s 適配器=%s 紅石=%s)，略過", name,
@@ -439,70 +453,6 @@ end
 
 local function allOff(list)
   for _, R in ipairs(list) do pcall(R.rs.setOutput, R.u.rsSide or DEFAULT_RS_SIDE, 0) end
-end
-
-local function run()
-  local cfg = loadCfg()
-  if discover(cfg) > 0 then
-    saveCfg(cfg)
-    log("發現新的轉運器 / 紅石端口，已預存；請執行 reactor_auto setup 完成設定")
-  end
-  local list = buildRuntime(cfg)
-  if #list == 0 then
-    print("沒有可運轉的反應爐。請先執行：reactor_auto setup")
-    return
-  end
-
-  local ok, err = pcall(function()
-    allOff(list)
-    log("啟動：%d 座反應爐，燃料=%s 冷卻=%s", #list, FUEL_NAME, COOLANT_NAME)
-    local lastDiscover, lastStatus = computer.uptime(), computer.uptime()
-    while true do
-      local now = computer.uptime()
-      local soonest = now + 1
-      for _, R in ipairs(list) do
-        local okStep, errStep = pcall(step, R, now)
-        if not okStep then
-          setOut(R, false)
-          R.invNext = now + RETRY_WAIT
-          log("%s：發生錯誤，已關閉紅石：%s", R.name, tostring(errStep))
-        end
-        soonest = math.min(soonest, R.invNext)
-      end
-
-      if now - lastDiscover >= DISCOVER_EVERY then
-        lastDiscover = now
-        if discover(cfg) > 0 then
-          saveCfg(cfg)
-          log("發現新的轉運器 / 紅石端口，已預存；請執行 reactor_auto setup 設定後重新啟動")
-        end
-      end
-      if now - lastStatus >= 60 then
-        lastStatus = now
-        for _, R in ipairs(list) do
-          log("%s：%s，熱度 %.1f%%", R.name, R.state or "?", R.heatPct or 0)
-        end
-      end
-
-      local wait = clamp(soonest - computer.uptime(), 0.1, 1)
-      local name, _, char = event.pull(wait)       -- Ctrl+Alt+C 會在這裡丟出 interrupted
-      if name == "key_down" and char == 114 then   -- r：解除過熱鎖定
-        for _, R in ipairs(list) do
-          if R.scram then
-            R.scram = false
-            R.invNext = 0
-            log("%s：已解除過熱鎖定", R.name)
-          end
-        end
-      end
-    end
-  end)
-  allOff(list)                                      -- 無論正常結束或出錯，都先關閉所有反應爐
-  if not ok and not tostring(err):find("interrupted") then
-    io.stderr:write("程式錯誤，已關閉所有反應爐：" .. tostring(err) .. "\n")
-  else
-    print("已停止，所有反應爐紅石已關閉。")
-  end
 end
 
 -- ================= 設定：共用功能 =================
@@ -1002,25 +952,188 @@ local function setupUI(cfg)
   end)
 end
 
-local function setup()
-  if not (component.isAvailable("gpu") and component.isAvailable("screen")) then
-    print("設定需要螢幕與顯卡 (觸控介面)，請接上螢幕後再執行 reactor_auto setup")
-    return
-  end
+-- ================= 控制畫面 =================
+local function app(openSetup)
   local cfg = loadCfg()
-  discover(cfg)
-  saveCfg(cfg)
-  local ok, err = pcall(setupUI, cfg)
-  for _, u in ipairs(cfg.units) do                 -- 離開前確保測試輸出都已關閉
-    local p = getProxy(u.rs)
-    if p then pcall(p.setOutput, u.rsSide or DEFAULT_RS_SIDE, 0) end
+  if discover(cfg) > 0 then
+    saveCfg(cfg)
+    log("發現新的轉運器 / 紅石端口，已預存；請按 [ 設定 ] 完成設定")
   end
-  pcall(function() require("term").clear() end)
+  local gui = component.isAvailable("gpu") and component.isAvailable("screen")
+  GUI = gui
+  local list = buildRuntime(cfg)
+  local running, needClear, lastSig = true, true, nil
+
+  local gpu, unicode, W, H
+  local COL = { bg = 0x111111, head = 0x004488, btn = 0x2d5a87, ok = 0x007733, warn = 0xAA6600,
+                bad = 0xAA2222, dim = 0x888888, txt = 0xFFFFFF }
+  local buttons = {}
+  if gui then
+    unicode = require("unicode")
+    gpu = component.gpu
+    local mw, mh = gpu.maxResolution()
+    pcall(gpu.setResolution, math.min(80, mw), math.min(25, mh))
+    W, H = gpu.getResolution()
+  end
+
+  local function fit(str, w)
+    str = tostring(str)
+    while unicode.len(str) > 0 and unicode.wlen(str) > w do str = unicode.sub(str, 1, unicode.len(str) - 1) end
+    return str
+  end
+  local function put(x, y, str, fg, w)
+    gpu.setBackground(COL.bg)
+    gpu.setForeground(fg or COL.txt)
+    local t = fit(str, w or (W - x + 1))
+    gpu.set(x, y, t .. string.rep(" ", math.max(0, (w or (W - x + 1)) - unicode.wlen(t))))
+  end
+  local function button(x, y, w, label, bg, fn)
+    gpu.setBackground(bg)
+    gpu.setForeground(COL.txt)
+    gpu.fill(x, y, w, 1, " ")
+    local lab = fit(label, w)
+    gpu.set(x + math.max(0, math.floor((w - unicode.wlen(lab)) / 2)), y, lab)
+    gpu.setBackground(COL.bg)
+    buttons[#buttons + 1] = { x1 = x, y1 = y, x2 = x + w - 1, y2 = y, fn = fn }
+  end
+
+  local function startAll() for _, R in ipairs(list) do if not R.enabled then R.enabled, R.invNext = true, 0; log("%s：啟動", R.name) end end end
+  local function stopAll() for _, R in ipairs(list) do if R.enabled then R.enabled = false; log("%s：停止", R.name) end end; allOff(list) end
+  local function unlock()
+    for _, R in ipairs(list) do
+      if R.scram then R.scram, R.invNext = false, 0; log("%s：已解除過熱鎖定", R.name) end
+    end
+  end
+
+  local function enterSetup()
+    stopAll()
+    allOff(list)
+    local ok, r = pcall(setupUI, cfg)
+    for _, u in ipairs(cfg.units) do
+      local p = getProxy(u.rs)
+      if p then pcall(p.setOutput, u.rsSide or DEFAULT_RS_SIDE, 0) end
+    end
+    if not ok or r ~= "save" then cfg = loadCfg() end
+    if not ok and tostring(r):find("interrupted") then running = false end
+    list = buildRuntime(cfg)                        -- 設定後所有反應爐回到「停止」
+    needClear, lastSig = true, nil
+  end
+
+  local function draw()
+    local rows = {}
+    for _, R in ipairs(list) do
+      rows[#rows + 1] = string.format("%s|%s|%.1f|%s", R.name, R.state or "?", R.heatPct or -1, tostring(R.enabled))
+    end
+    local sig = table.concat(rows, ";") .. "#" .. #LOGS .. "#" .. #cfg.units
+    if sig == lastSig and not needClear then return end
+    lastSig = sig
+    buttons = {}
+    if needClear then
+      gpu.setBackground(COL.bg); gpu.setForeground(COL.txt)
+      gpu.fill(1, 1, W, H, " ")
+      needClear = false
+    end
+    gpu.setBackground(COL.head)
+    gpu.fill(1, 1, W, 1, " ")
+    gpu.set(2, 1, fit("GTNH 反應爐控制  (啟動程式時預設停止，請按 [ 啟動 ])", W - 2))
+    gpu.setBackground(COL.bg)
+
+    for k = 1, 8 do
+      local R = list[k]
+      local y = 3 + (k - 1) * 2
+      if R then
+        local pct = R.heatPct
+        local state = R.state or "?"
+        local fg = COL.txt
+        if R.scram then fg = COL.bad elseif R.replacing then fg = COL.warn elseif not R.enabled then fg = COL.dim end
+        put(3, y, R.name, COL.txt, 14)
+        put(18, y, state, fg, 34)
+        put(53, y, pct and string.format("熱度 %5.1f%%", pct) or "熱度  --", pct and pct >= 60 and COL.warn or COL.txt, 14)
+        if R.scram then
+          button(W - 12, y, 10, "[ 鎖定 ]", COL.bad, function() end)
+        elseif R.enabled then
+          button(W - 12, y, 10, "[ 停止 ]", COL.bad, function() R.enabled = false; log("%s：停止", R.name) end)
+        else
+          button(W - 12, y, 10, "[ 啟動 ]", COL.ok, function() R.enabled, R.invNext = true, 0; log("%s：啟動", R.name) end)
+        end
+      else
+        put(3, y, "", COL.txt, W - 2)
+        put(W - 12, y, "", COL.txt, 12)
+      end
+    end
+    local notReady = #cfg.units - #list
+    if #list == 0 then put(3, 3, "沒有可運轉的反應爐，請按 [ 設定 ] 完成配對。", COL.warn, W - 3)
+    elseif notReady > 0 then put(3, 19, notReady .. " 座反應爐尚未設定完成或元件離線，請按 [ 設定 ]。", COL.warn, W - 3)
+    else put(3, 19, "", COL.txt, W - 3) end
+    for k = 1, 3 do
+      put(2, 19 + k, LOGS[#LOGS - 3 + k] or "", COL.dim, W - 1)
+    end
+    button(2, H, 12, "[ 全部啟動 ]", COL.ok, startAll)
+    button(15, H, 12, "[ 全部停止 ]", COL.bad, stopAll)
+    button(28, H, 12, "[ 解除鎖定 ]", COL.btn, unlock)
+    button(41, H, 8, "[ 設定 ]", COL.btn, enterSetup)
+    button(50, H, 8, "[ 離開 ]", COL.warn, function() running = false end)
+  end
+
+  local ok, err = pcall(function()
+    allOff(list)
+    log("啟動：%d 座反應爐 (全部停止)，燃料=%s 冷卻=%s", #list, FUEL_NAME, COOLANT_NAME)
+    if gui and openSetup then enterSetup() end
+    local lastDiscover, lastStatus = computer.uptime(), computer.uptime()
+    while running do
+      local now = computer.uptime()
+      local soonest = now + 1
+      for _, R in ipairs(list) do
+        local okStep, errStep = pcall(step, R, now)
+        if not okStep then
+          setOut(R, false)
+          R.invNext = now + RETRY_WAIT
+          log("%s：發生錯誤，已關閉紅石：%s", R.name, tostring(errStep))
+        end
+        soonest = math.min(soonest, R.invNext)
+      end
+
+      if now - lastDiscover >= DISCOVER_EVERY then
+        lastDiscover = now
+        if discover(cfg) > 0 then
+          saveCfg(cfg)
+          log("發現新的轉運器 / 紅石端口，已預存；請按 [ 設定 ] 完成設定")
+        end
+      end
+      if now - lastStatus >= 60 then
+        lastStatus = now
+        for _, R in ipairs(list) do log("%s：%s，熱度 %.1f%%", R.name, R.state or "?", R.heatPct or 0) end
+      end
+      if gui then draw() end
+
+      local wait = clamp(soonest - computer.uptime(), 0.1, 1)
+      local name, _, a, b = event.pull(wait)         -- Ctrl+Alt+C 會在這裡丟出 interrupted
+      if name == "touch" and gui then
+        for i = #buttons, 1, -1 do
+          local btn = buttons[i]
+          if a >= btn.x1 and a <= btn.x2 and b >= btn.y1 and b <= btn.y2 then
+            btn.fn()
+            lastSig = nil
+            break
+          end
+        end
+      elseif name == "key_down" then
+        if a == 114 then unlock()                   -- r
+        elseif a == 115 then startAll()             -- s
+        elseif a == 120 then stopAll() end          -- x
+      end
+    end
+  end)
+  allOff(list)                                      -- 無論正常結束或出錯，都先關閉所有反應爐
+  GUI = false
+  if gui then pcall(function() require("term").clear() end) end
   if not ok and not tostring(err):find("interrupted") then
-    io.stderr:write("設定介面發生錯誤：" .. tostring(err) .. "\n")
+    io.stderr:write("程式錯誤，已關閉所有反應爐：" .. tostring(err) .. "\n")
+  else
+    print("已停止，所有反應爐紅石已關閉。")
   end
 end
 
 -- ---------- 進入點 ----------
 local args = { ... }
-if args[1] == "setup" then setup() else run() end
+app(args[1] == "setup")
