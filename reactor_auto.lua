@@ -1117,7 +1117,7 @@ local function app(openSetup)
           local function fmtEta(e)
             if not e then return "--" end
             e = math.max(0, e)
-            if e >= 60 then return string.format("%d分%02d秒", math.floor(e / 60), math.floor(e % 60)) end
+            if e >= 60 then return string.format("%.0f分%02.0f秒", math.floor(e / 60), math.floor(e % 60)) end
             return string.format("%.0f秒", e)
           end
           put(5, y + 1, string.format("輸出 %s EU/t   燃料燃燒 %s   最熱冷卻 %s   預計換料 %s",
