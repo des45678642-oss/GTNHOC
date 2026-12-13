@@ -1118,10 +1118,10 @@ local function app(openSetup)
             if not e then return "--" end
             e = math.max(0, e)
             if e >= 60 then return string.format("%d分%02d秒", math.floor(e / 60), math.floor(e % 60)) end
-            return string.format("%d秒", e)
+            return string.format("%.0f秒", e)
           end
           put(5, y + 1, string.format("輸出 %s EU/t   燃料燃燒 %s   最熱冷卻 %s   預計換料 %s",
-            R.eu and string.format("%d", R.eu) or "--",
+            R.eu and string.format("%.0f", R.eu) or "--",
             info and info.fuelPct and string.format("%.0f%%", info.fuelPct) or "--",
             info and string.format("%.0f%%", info.maxCool) or "--", fmtEta(eta)), COL.dim, W - 5)
         else
