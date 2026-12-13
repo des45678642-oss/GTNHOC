@@ -75,12 +75,25 @@ local ME_NAMES = {
   ["tile.fluid_interface"] = true,
 }
 
-local fuelHeat, coolantCap = FUEL_HEAT[FUEL_NAME], COOLANT_CAP[COOLANT_NAME]
-if not fuelHeat then error("FUEL_NAME 不在 FUEL_HEAT 表內: " .. tostring(FUEL_NAME)) end
+local coolantCap = COOLANT_CAP[COOLANT_NAME]
+if not FUEL_HEAT[FUEL_NAME] then error("FUEL_NAME 不在 FUEL_HEAT 表內: " .. tostring(FUEL_NAME)) end
 if not coolantCap then error("COOLANT_NAME 不在 COOLANT_CAP 表內: " .. tostring(COOLANT_NAME)) end
-local RATE = {}   -- 各格冷卻單元升溫速度 (%/秒) = 燃料熱量 / 冷卻單元熱容 * 排布比例
-for slot, share in pairs(SHARE) do RATE[slot] = fuelHeat / coolantCap * share end
-if RATE[26] > 10 then error("冷卻單元熱容過小，無法承受此燃料") end
+
+-- 各格冷卻單元升溫速度 (%/秒) = 燃料熱量 / 冷卻單元熱容 * 排布比例 (每座反應爐各自依燃料計算)
+local RATE_CACHE = {}
+local function rateFor(fuel)
+  local heat = FUEL_HEAT[fuel]
+  if not heat then return nil, "不認得的燃料：" .. tostring(fuel) end
+  if not RATE_CACHE[fuel] then
+    local rate = {}
+    for slot, share in pairs(SHARE) do rate[slot] = heat / coolantCap * share end
+    RATE_CACHE[fuel] = rate
+  end
+  local rate = RATE_CACHE[fuel]
+  if rate[26] > 10 then return nil, "冷卻單元熱容過小，無法承受此燃料" end
+  return rate
+end
+local function fuelLabel(fuel) return (tostring(fuel):gsub("^gregtech:gt%.rod", "")) end
 
 -- ---------- 小工具 ----------
 local LOGS, GUI = {}, false
@@ -144,7 +157,7 @@ end
 local function hasStock(tp, side)
   local size = tp.getInventorySize(side) or 0
   for _, v in ipairs(readInventory(tp, side, size)) do
-    if v.name == FUEL_NAME or (v.name == COOLANT_NAME and (v.damage or 100) < FRESH_BELOW) then
+    if FUEL_HEAT[v.name] or (v.name == COOLANT_NAME and (v.damage or 100) < FRESH_BELOW) then
       return true
     end
   end
@@ -256,7 +269,7 @@ local function usedBy(cfg, field, addr, except)
 end
 
 -- ---------- 執行期 ----------
-local function analyze(items)
+local function analyze(items, fuel, RATE)
   local urgent, soon, wait = {}, {}, MAX_WAIT
   for i = 1, SLOTS do
     local v = items[i] or {}
@@ -269,7 +282,7 @@ local function analyze(items)
         if dmg >= BATCH_AT then soon[#soon + 1] = i end
         wait = math.min(wait, (SWAP_AT - dmg) / rate - 3)
       end
-    elseif v.name ~= FUEL_NAME then                -- 燃料棒格
+    elseif v.name ~= fuel then                -- 燃料棒格
       urgent[#urgent + 1] = i
     end
   end
@@ -282,7 +295,7 @@ local function scanStock(R)
   local items = readInventory(R.tp, R.u.supply, size)
   for i = 1, size do
     local v = items[i]
-    if v.name == FUEL_NAME then
+    if v.name == R.fuel then
       stock.fuel[#stock.fuel + 1] = { slot = i, left = v.size or 1 }
     elseif v.name == COOLANT_NAME and (v.damage or 100) < FRESH_BELOW then
       stock.cool[#stock.cool + 1] = { slot = i, left = v.size or 1 }
@@ -317,8 +330,8 @@ end
 -- urgent 一定要換 (缺備品就回報失敗)；soon 有備品才順便換
 local function replaceSlots(R, urgent, soon, items)
   local stock = scanStock(R)
-  local function poolOf(slot) return RATE[slot] and stock.cool or stock.fuel end
-  local function kindOf(slot) return RATE[slot] and "冷卻單元" or "燃料棒" end
+  local function poolOf(slot) return R.rate[slot] and stock.cool or stock.fuel end
+  local function kindOf(slot) return R.rate[slot] and "冷卻單元" or "燃料棒" end
 
   for _, slot in ipairs(urgent) do
     local supplySlot = take(poolOf(slot))
@@ -389,7 +402,7 @@ local function step(R, now)
   -- 2. 庫存檢查 (到時間才做)
   if now >= R.invNext then
     local items = readInventory(R.tp, R.u.side, SLOTS)
-    local urgent, soon, wait = analyze(items)
+    local urgent, soon, wait = analyze(items, R.fuel, R.rate)
     if #urgent > 0 then
       R.replacing = true
       setOut(R, false)
@@ -438,8 +451,13 @@ local function buildRuntime(cfg)
       log("%s (轉運器 %s 的 %s 面) 尚未設定完成：缺 %s，請到 [ 設定 ] 完成設定",
         name, short(u.tp), sideName(u.side), table.concat(miss, "、"))
     else
-      local R = { u = u, name = name, tp = getProxy(u.tp), ad = getProxy(u.adapter), rs = getProxy(u.rs) }
-      if R.tp and R.ad and R.rs then
+      local R = { u = u, name = name, tp = getProxy(u.tp), ad = getProxy(u.adapter), rs = getProxy(u.rs),
+                  fuel = u.fuel or FUEL_NAME }
+      local rerr
+      R.rate, rerr = rateFor(R.fuel)
+      if not R.rate then
+        log("%s：%s，略過", name, rerr)
+      elseif R.tp and R.ad and R.rs then
         R.invNext, R.scram, R.replacing, R.enabled = 0, false, false, false
         list[#list + 1] = R
       else
@@ -546,9 +564,12 @@ local function prefill(u)
     if rs then pcall(rs.setOutput, u.rsSide or DEFAULT_RS_SIDE, 0) end   -- 填充時確保反應爐關閉
   end
   local items = readInventory(tp, u.side, SLOTS)
-  local urgent = analyze(items)
+  local fuel = u.fuel or FUEL_NAME
+  local rate, rerr = rateFor(fuel)
+  if not rate then return false, rerr end
+  local urgent = analyze(items, fuel, rate)
   if #urgent == 0 then return true, "排布已經完整，不需要補充" end
-  local R = { tp = tp, u = u, name = "預填充" }
+  local R = { tp = tp, u = u, name = "預填充", fuel = fuel, rate = rate }
   local ok, why = replaceSlots(R, urgent, {}, items)
   if not ok then return false, tostring(why) end
   return true, "已補充 " .. #urgent .. " 格"
@@ -858,6 +879,35 @@ local function setupUI(cfg)
     end)
   end
 
+  -- ---------- 選擇燃料 ----------
+  local function fuelPage(u, name)
+    local names = {}
+    for n in pairs(FUEL_HEAT) do names[#names + 1] = n end
+    table.sort(names)
+    local page = 1
+    loop(function()
+      newScreen("選擇燃料 — " .. name)
+      put(3, 3, "同一座反應爐只用一種燃料 (目前：" .. fuelLabel(u.fuel or FUEL_NAME) .. ")", COL.dim)
+      local per, pages = paging(#names, 5, H - 3, 2)
+      page = clamp(page, 1, pages)
+      for k = 1, per do
+        local n = names[(page - 1) * per + k]
+        if n then
+          local rate, why = rateFor(n)
+          local label = string.format("%s  (發熱 %s)%s", fuelLabel(n), tostring(FUEL_HEAT[n]), rate and "" or "  不可用：冷卻不足")
+          button(3, 5 + (k - 1) * 2, W - 4, 1, label,
+            (u.fuel or FUEL_NAME) == n and COL.ok or (rate and COL.btn or COL.dim), function()
+              if not rate then msg({ why, "目前的冷卻排布撐不住這種燃料。" }) return end
+              u.fuel = n
+              return "done"
+            end)
+        end
+      end
+      button(3, H - 2, 12, 1, "[ 返回 ]", COL.warn, function() return "back" end)
+      pagerButtons(page, pages, function(p) page = p end)
+    end)
+  end
+
   -- ---------- 單座反應爐 ----------
   local function unitPage(i)
     local u = cfg.units[i]
@@ -897,6 +947,7 @@ local function setupUI(cfg)
         if u.supply ~= nil then u.output = u.supply
         elseif u.output ~= nil then u.supply = u.output end
       end)
+      row(19, "燃料：", fuelLabel(u.fuel or FUEL_NAME), "[ 變更 ]", function() fuelPage(u, name) end)
       put(3, 15, "測試紅石輸出 (確認反應爐有啟動)：", COL.dim)
       button(W - 17, 15, 14, 1, testOn and "[ 關閉輸出 ]" or "[ 開啟輸出 ]", testOn and COL.bad or COL.btn, function()
         if not u.rs then msg({ "請先選擇紅石端口。" }) return end
@@ -1077,7 +1128,7 @@ local function app(openSetup)
 
   local ok, err = pcall(function()
     allOff(list)
-    log("啟動：%d 座反應爐 (全部停止)，燃料=%s 冷卻=%s", #list, FUEL_NAME, COOLANT_NAME)
+    log("啟動：%d 座反應爐 (全部停止)，冷卻=%s", #list, COOLANT_NAME)
     if gui and openSetup then enterSetup() end
     local lastDiscover, lastStatus = computer.uptime(), computer.uptime()
     while running do
