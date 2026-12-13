@@ -1002,133 +1002,25 @@ local function setupUI(cfg)
   end)
 end
 
--- ================= 設定：文字介面 (沒有螢幕時的備用方案) =================
-local function ask(prompt)
-  io.write(prompt)
-  local s = io.read()
-  if s == nil then return nil end
-  return trim(s)
-end
-
-local function parseSide(str, default)
-  if str == nil or str == "" then return default end
-  local n = tonumber(str)
-  if n and n >= 0 and n <= 5 then return math.floor(n) end
-  local v = sides[str]
-  if type(v) == "number" then return v end
-  return nil
-end
-
-local function setupText(cfg)
-  local function pairAdapterText(u)
-    local addr, why, left = autoPairAdapter(cfg, u)
-    if left then print("請手動取出反應爐第 " .. left .. " 格的冷卻單元。") end
-    if addr then
-      u.adapter = addr
-      print("自動配對成功：適配器 " .. short(addr))
-      return
-    end
-    print("自動配對失敗：" .. tostring(why))
-    local free = freeAdapters(cfg, u)
-    while true do
-      print("m) 標記物品法  l) 從清單手動選擇  b) 返回")
-      local c = ask("> ")
-      if c == nil or c == "b" then return end
-      if c == "m" then
-        local st, err = markerPrepare(u, free)
-        if not st then
-          print(err)
-        else
-          print(string.format("請在該反應爐的第 %d 格放入一顆冷卻單元", st.slot))
-          ask("放好後按 Enter：")
-          local a, w = markerCheck(u, free, st)
-          if a then u.adapter = a; print("配對成功：適配器 " .. short(a) .. "，請取出冷卻單元。") return end
-          print(w)
-        end
-      elseif c == "l" then
-        for i, a in ipairs(free) do print(string.format("  %d) 適配器 %s", i, short(a))) end
-        local n = tonumber(ask("編號：") or "")
-        if n and free[n] then u.adapter = free[n] return end
-        print("無效的編號。")
-      end
-    end
+local function setup()
+  if not (component.isAvailable("gpu") and component.isAvailable("screen")) then
+    print("設定需要螢幕與顯卡 (觸控介面)，請接上螢幕後再執行 reactor_auto setup")
+    return
   end
-
-  local function chooseRedstoneText(u)
-    local list, online = redstoneList(cfg)
-    for i, addr in ipairs(list) do
-      local owner = usedBy(cfg, "rs", addr, u)
-      print(string.format("  %d) %s %s%s", i, short(addr), online[addr] and "" or "(離線) ",
-        owner and ("— 已被 " .. (owner.name or owner.id) .. " 使用") or ""))
-    end
-    print("輸入編號選擇；a 自動測試；b 返回")
-    local c = ask("> ")
-    if c == "a" then
-      local addr, why = autoTestRedstone(cfg, u)
-      if addr then u.rs = addr; print("自動測試成功：" .. short(addr)) else print("自動測試失敗：" .. tostring(why)) end
-    elseif tonumber(c or "") and list[tonumber(c)] then
-      local s = parseSide(ask("輸出面 (預設 bottom) > "), DEFAULT_RS_SIDE)
-      if s then u.rs, u.rsSide = list[tonumber(c)], s end
-    end
-  end
-
-  while true do
-    print("\n===== 反應爐設定 =====")
-    for i, u in ipairs(cfg.units) do
-      print(string.format("  %d) %s  轉運器 %s 的 %s 面  —  %s", i, unitName(cfg, i), short(u.tp), sideName(u.side), unitStatus(u)))
-    end
-    print("輸入編號設定；r 重新搜尋；s 儲存並離開；q 不儲存離開")
-    local c = ask("> ")
-    if c == nil or c == "q" then print("未儲存。") return
-    elseif c == "s" then saveCfg(cfg) print("已儲存。") return
-    elseif c == "r" then discover(cfg) saveCfg(cfg)
-    else
-      local n = tonumber(c)
-      local u = n and cfg.units[n]
-      if u then
-        while true do
-          print(string.format("\n[%s] 1) 配對適配器(%s) 2) 紅石端口(%s 面 %s) 3) 容器面(%s/%s) 4) 預填充 b) 返回",
-            unitName(cfg, n), short(u.adapter), short(u.rs), sideName(u.rsSide), sideName(u.supply), sideName(u.output)))
-          local k = ask("> ")
-          if k == nil or k == "b" then break end
-          if k == "1" then pairAdapterText(u)
-          elseif k == "2" then chooseRedstoneText(u)
-          elseif k == "4" then
-            local ok, info = prefill(u)
-            print((ok and "完成：" or "失敗：") .. info)
-          elseif k == "3" then
-            local s = parseSide(ask("備品箱面 (0下 1上 2北 3南 4西 5東) > "), nil)
-            local o = parseSide(ask("回收箱面 > "), nil)
-            if s ~= nil and o ~= nil then u.supply, u.output = s, o end
-          end
-        end
-        saveCfg(cfg)
-      end
-    end
-  end
-end
-
-local function setup(mode)
   local cfg = loadCfg()
-  local added = discover(cfg)
+  discover(cfg)
   saveCfg(cfg)
-  local useUI = mode ~= "text" and component.isAvailable("gpu") and component.isAvailable("screen")
-  if useUI then
-    local ok, err = pcall(setupUI, cfg)
-    for _, u in ipairs(cfg.units) do                 -- 離開前確保測試輸出都已關閉
-      local p = getProxy(u.rs)
-      if p then pcall(p.setOutput, u.rsSide or DEFAULT_RS_SIDE, 0) end
-    end
-    pcall(function() require("term").clear() end)
-    if not ok and not tostring(err):find("interrupted") then
-      io.stderr:write("設定介面發生錯誤：" .. tostring(err) .. "\n")
-    end
-  else
-    if added > 0 then print("搜尋到 " .. added .. " 個新項目，已預存。") end
-    setupText(cfg)
+  local ok, err = pcall(setupUI, cfg)
+  for _, u in ipairs(cfg.units) do                 -- 離開前確保測試輸出都已關閉
+    local p = getProxy(u.rs)
+    if p then pcall(p.setOutput, u.rsSide or DEFAULT_RS_SIDE, 0) end
+  end
+  pcall(function() require("term").clear() end)
+  if not ok and not tostring(err):find("interrupted") then
+    io.stderr:write("設定介面發生錯誤：" .. tostring(err) .. "\n")
   end
 end
 
 -- ---------- 進入點 ----------
 local args = { ... }
-if args[1] == "setup" then setup(args[2]) else run() end
+if args[1] == "setup" then setup() else run() end
