@@ -1,0 +1,1103 @@
+-- GTNH 反應爐自動換料 + 過熱保護 (OpenOS 電腦版 v2)
+--
+-- 用法：
+--   reactor_auto setup    設定介面 (配對轉運器 / 適配器 / 紅石端口 / 容器面)
+--   reactor_auto          依設定運轉 (Ctrl+Alt+C 停止；運轉中按 r 解除過熱鎖定)
+--
+-- 設備：每座六倉反應爐 1 個轉運器 (自動偵測)、1 個適配器 (reactor_chamber，過熱保護)、
+--       1 個 Redstone I/O 端口 (預設朝下)；另有備品箱與回收箱 (或同一個 ME 介面)。
+-- 排布：54 格中 SHARE 表列出的 14 格放冷卻單元，其餘 40 格放燃料棒。
+-- 換料：冷卻單元熱量(damage) >= SWAP_AT 或格子內容不對 → 關紅石停機 → 換料 → 恢復運轉。
+
+local component = require("component")
+local computer = require("computer")
+local event = require("event")
+local sides = require("sides")
+local serialization = require("serialization")
+
+-- ================= 設定 =================
+local FUEL_NAME    = "gregtech:gt.rodThorium4"              -- Quad Fuel Rod (Thorium)
+local COOLANT_NAME = "gregtech:gt.360k_Helium_Coolantcell"  -- 360k He Coolant Cell
+
+local CFG_PATH        = "/etc/reactor_auto.cfg"
+local DEFAULT_RS_SIDE = sides.bottom   -- 紅石端口預設朝下
+
+local SWAP_AT    = 95    -- 冷卻單元熱量 % 達到此值就更換
+local BATCH_AT   = 90    -- 停機換料時，熱量達到此值的冷卻單元也順便更換
+local SCRAM_HEAT = 75    -- 反應爐熱度 % 達到此值立刻停機並鎖定 (運轉中按 r 解除)
+
+local STOP_WAIT   = 1    -- 關紅石後等待幾秒才開始換料
+local MAX_WAIT    = 5    -- 兩次庫存檢查最長間隔 (秒)
+local MIN_WAIT    = 0.3  -- 兩次庫存檢查最短間隔 (秒)
+local RETRY_WAIT  = 10   -- 缺備品 / 回收箱滿 / 讀取失敗時，幾秒後再試
+local FRESH_BELOW = 70   -- 備品箱內冷卻單元 damage 低於此值才算可用
+local DISCOVER_EVERY = 30  -- 運轉中每幾秒搜尋一次新轉運器 / 紅石端口
+
+-- 燃料每秒熱量、冷卻單元熱容 (取自原腳本)
+local FUEL_HEAT = {
+  ["gregtech:gt.rodThorium4"] = 4,
+  ["gregtech:gt.rodUranium4"] = 13,
+  ["gregtech:gt.rodHighDensityUranium4"] = 13,
+  ["gregtech:gt.rodMOX4"] = 13,
+  ["gregtech:gt.rodHighDensityPlutonium4"] = 13,
+  ["gregtech:gt.rodNaquadria4"] = 13,
+  ["gregtech:gt.rodNaquadah32"] = 1050,
+  ["gregtech:gt.rodTiberium4"] = 13,
+  ["gregtech:gt.rodExcitedUranium4"] = 200,
+  ["gregtech:gt.rodExcitedPlutonium4"] = 200,
+}
+local COOLANT_CAP = {
+  ["gregtech:gt.60k_Helium_Coolantcell"] = 6,
+  ["gregtech:gt.180k_Helium_Coolantcell"] = 18,
+  ["gregtech:gt.360k_Helium_Coolantcell"] = 36,
+  ["gregtech:gt.60k_NaK_Coolantcell"] = 6,
+  ["gregtech:gt.180k_NaK_Coolantcell"] = 18,
+  ["gregtech:gt.360k_NaK_Coolantcell"] = 36,
+  ["gregtech:gt.180k_Space_Coolantcell"] = 18,
+  ["gregtech:gt.360k_Space_Coolantcell"] = 36,
+  ["gregtech:gt.540k_Space_Coolantcell"] = 54,
+  ["gregtech:gt.1080k_Space_Coolantcell"] = 108,
+  ["gregtech:gt.neutroniumHeatCapacitor"] = 1e5,
+}
+
+-- 冷卻單元排布：格號 (1~54，轉運器格號) -> 該格承擔的熱量比例 (原腳本單一燃料排布)
+local SHARE = {
+  [3] = 0.8, [6] = 0.5, [9] = 0.5, [10] = 0.7, [15] = 0.7, [22] = 0.9, [26] = 1,
+  [29] = 1, [33] = 0.9, [40] = 0.7, [45] = 0.7, [46] = 0.5, [49] = 0.5, [52] = 0.8,
+}
+-- =======================================
+
+local SLOTS, GRID_W = 54, 9
+local ME_NAMES = {
+  ["tile.appliedenergistics2.BlockInterface"] = true,
+  ["tile.fluid_interface"] = true,
+}
+
+local fuelHeat, coolantCap = FUEL_HEAT[FUEL_NAME], COOLANT_CAP[COOLANT_NAME]
+if not fuelHeat then error("FUEL_NAME 不在 FUEL_HEAT 表內: " .. tostring(FUEL_NAME)) end
+if not coolantCap then error("COOLANT_NAME 不在 COOLANT_CAP 表內: " .. tostring(COOLANT_NAME)) end
+local RATE = {}   -- 各格冷卻單元升溫速度 (%/秒) = 燃料熱量 / 冷卻單元熱容 * 排布比例
+for slot, share in pairs(SHARE) do RATE[slot] = fuelHeat / coolantCap * share end
+if RATE[26] > 10 then error("冷卻單元熱容過小，無法承受此燃料") end
+
+-- ---------- 小工具 ----------
+local function log(fmt, ...)
+  print(string.format("[%7.1f] ", computer.uptime()) .. string.format(fmt, ...))
+end
+local function short(addr) return addr and addr:sub(1, 8) or "-" end
+local function sideName(s) if s == nil then return "-" end return sides[s] or tostring(s) end
+local function trim(s) return ((s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
+local function clamp(x, lo, hi) return math.max(lo, math.min(hi, x)) end
+local function moved(n) return tonumber(n) or 0 end
+
+local function getProxy(addr)
+  if not addr or addr == "" then return nil end
+  local ok, p = pcall(component.proxy, addr)
+  if ok then return p end
+  return nil
+end
+
+local function listComponents(kind)
+  local t = {}
+  for addr in component.list(kind) do t[#t + 1] = addr end
+  table.sort(t)
+  return t
+end
+
+-- ---------- 設定檔 ----------
+local function loadCfg()
+  local f = io.open(CFG_PATH, "r")
+  if f then
+    local s = f:read("*a")
+    f:close()
+    local t = serialization.unserialize(s)
+    if type(t) == "table" then
+      t.units = t.units or {}
+      t.redstones = t.redstones or {}
+      return t
+    end
+  end
+  return { units = {}, redstones = {} }
+end
+
+local function saveCfg(cfg)
+  local f = assert(io.open(CFG_PATH, "w"))
+  f:write(serialization.serialize(cfg))
+  f:close()
+end
+
+-- ---------- 庫存讀取 ----------
+-- 迭代器依格號順序回傳；空格回傳空表
+local function readInventory(tp, side, count)
+  local it = tp.getAllStacks(side)
+  local items = {}
+  for i = 1, count do items[i] = it() or {} end
+  return items
+end
+
+local function hasStock(tp, side)
+  local size = tp.getInventorySize(side) or 0
+  for _, v in ipairs(readInventory(tp, side, size)) do
+    if v.name == FUEL_NAME or (v.name == COOLANT_NAME and (v.damage or 100) < FRESH_BELOW) then
+      return true
+    end
+  end
+  return false
+end
+
+-- ---------- 自動偵測 ----------
+-- 掃描轉運器六個面：找出反應爐、ME 介面、一般容器，並嘗試判斷備品箱 / 回收箱
+local function scanSides(tp)
+  local r = { reactors = {}, others = {} }
+  for side = 0, 5 do
+    local ok, name, size = pcall(function()
+      return tp.getInventoryName(side), tp.getInventorySize(side)
+    end)
+    if ok and name and (size or 0) > 0 then
+      if name == "blockReactorChamber" then
+        if size >= SLOTS then r.reactors[#r.reactors + 1] = side end
+      elseif ME_NAMES[name] then
+        r.me = side
+      else
+        r.others[#r.others + 1] = side
+      end
+    end
+  end
+  if r.me then
+    r.supply, r.output = r.me, r.me
+  elseif #r.others == 1 then
+    r.supply, r.output = r.others[1], r.others[1]
+  elseif #r.others == 2 then
+    local a, b = hasStock(tp, r.others[1]), hasStock(tp, r.others[2])
+    if a and not b then r.supply, r.output = r.others[1], r.others[2]
+    elseif b and not a then r.supply, r.output = r.others[2], r.others[1] end
+  end
+  return r
+end
+
+local function findUnit(cfg, id)
+  for _, u in ipairs(cfg.units) do if u.id == id then return u end end
+  return nil
+end
+
+-- 搜尋新的轉運器 / 反應爐 / 紅石端口，先預存進設定檔等待玩家設定。回傳新增數量
+local function discover(cfg)
+  local added = 0
+  for _, addr in ipairs(listComponents("redstone")) do
+    if not cfg.redstones[addr] then
+      cfg.redstones[addr] = { seen = os.time() }
+      added = added + 1
+    end
+  end
+  for _, addr in ipairs(listComponents("transposer")) do
+    local tp = getProxy(addr)
+    if tp then
+      local layout = scanSides(tp)
+      for _, side in ipairs(layout.reactors) do
+        local id = addr .. ":" .. side
+        if not findUnit(cfg, id) then
+          cfg.units[#cfg.units + 1] = {
+            id = id, tp = addr, side = side, rsSide = DEFAULT_RS_SIDE,
+            supply = layout.supply, output = layout.output,
+          }
+          added = added + 1
+        end
+      end
+    end
+  end
+  return added
+end
+
+-- ---------- 適配器 (reactor_chamber) 比對 ----------
+-- 適配器看到的冷卻單元：格號 -> 熱量 %
+local function adapterCells(ad)
+  local m = {}
+  for cy = 0, 5 do
+    for cx = 0, GRID_W - 1 do
+      local ok, info = pcall(ad.getSlotInfo, cx, cy)
+      if ok and type(info) == "table" and type(info.item) == "table"
+         and tonumber(info.maxHeat) and info.maxHeat > 0 then
+        m[cy * GRID_W + cx + 1] = (tonumber(info.heat) or 0) / info.maxHeat * 100
+      end
+    end
+  end
+  return m
+end
+
+-- 轉運器看到的冷卻單元：格號 -> damage (= 熱量 %)
+local function unitCells(tp, side)
+  local m = {}
+  local items = readInventory(tp, side, SLOTS)
+  for i = 1, SLOTS do
+    if items[i].name == COOLANT_NAME then m[i] = tonumber(items[i].damage) or 0 end
+  end
+  return m
+end
+
+local function sameCells(a, b)
+  for k, v in pairs(a) do
+    if b[k] == nil or math.abs(b[k] - v) > 2 then return false end
+  end
+  for k in pairs(b) do if a[k] == nil then return false end end
+  return true
+end
+
+local function usedBy(cfg, field, addr, except)
+  for _, u in ipairs(cfg.units) do
+    if u ~= except and u[field] == addr then return u end
+  end
+  return nil
+end
+
+-- ---------- 執行期 ----------
+local function analyze(items)
+  local urgent, soon, wait = {}, {}, MAX_WAIT
+  for i = 1, SLOTS do
+    local v = items[i] or {}
+    local rate = RATE[i]
+    if rate then                                   -- 冷卻單元格
+      local dmg = v.damage or 0
+      if v.name ~= COOLANT_NAME or dmg >= SWAP_AT then
+        urgent[#urgent + 1] = i
+      else
+        if dmg >= BATCH_AT then soon[#soon + 1] = i end
+        wait = math.min(wait, (SWAP_AT - dmg) / rate - 3)
+      end
+    elseif v.name ~= FUEL_NAME then                -- 燃料棒格
+      urgent[#urgent + 1] = i
+    end
+  end
+  return urgent, soon, clamp(wait, MIN_WAIT, MAX_WAIT)
+end
+
+local function scanStock(R)
+  local stock = { fuel = {}, cool = {} }
+  local size = R.tp.getInventorySize(R.u.supply) or 0
+  local items = readInventory(R.tp, R.u.supply, size)
+  for i = 1, size do
+    local v = items[i]
+    if v.name == FUEL_NAME then
+      stock.fuel[#stock.fuel + 1] = { slot = i, left = v.size or 1 }
+    elseif v.name == COOLANT_NAME and (v.damage or 100) < FRESH_BELOW then
+      stock.cool[#stock.cool + 1] = { slot = i, left = v.size or 1 }
+    end
+  end
+  return stock
+end
+
+local function take(pool)
+  for _, e in ipairs(pool) do
+    if e.left > 0 then
+      e.left = e.left - 1
+      return e.slot
+    end
+  end
+  return nil
+end
+
+local function swapSlot(R, slot, items, supplySlot)
+  local old = items[slot] or {}
+  if old.name then
+    if moved(R.tp.transferItem(R.u.side, R.u.output, old.size or 64, slot)) < 1 then
+      return false, "回收箱已滿或無法搬出舊物"
+    end
+  end
+  if moved(R.tp.transferItem(R.u.supply, R.u.side, 1, supplySlot, slot)) < 1 then
+    return false, "無法從備品箱放入新物"
+  end
+  return true
+end
+
+-- urgent 一定要換 (缺備品就回報失敗)；soon 有備品才順便換
+local function replaceSlots(R, urgent, soon, items)
+  local stock = scanStock(R)
+  local function poolOf(slot) return RATE[slot] and stock.cool or stock.fuel end
+  local function kindOf(slot) return RATE[slot] and "冷卻單元" or "燃料棒" end
+
+  for _, slot in ipairs(urgent) do
+    local supplySlot = take(poolOf(slot))
+    if not supplySlot then return false, "備品箱缺少" .. kindOf(slot) end
+    local ok, why = swapSlot(R, slot, items, supplySlot)
+    if not ok then return false, why end
+  end
+  local extra = 0
+  for _, slot in ipairs(soon) do
+    local supplySlot = take(poolOf(slot))
+    if supplySlot then
+      if not swapSlot(R, slot, items, supplySlot) then break end
+      extra = extra + 1
+    end
+  end
+  log("%s：換料完成，必要 %d 格，順便更換 %d 格", R.name, #urgent, extra)
+  return true
+end
+
+local function setOut(R, on)
+  pcall(R.rs.setOutput, R.u.rsSide or DEFAULT_RS_SIDE, on and 15 or 0)
+end
+
+local function setState(R, state)
+  if R.state ~= state then
+    R.state = state
+    log("%s：%s", R.name, state)
+  end
+end
+
+local function readHeat(R)
+  local ok, heat, maxH = pcall(function() return R.ad.getHeat(), R.ad.getMaxHeat() end)
+  if ok and type(heat) == "number" and type(maxH) == "number" and maxH > 0 then
+    return heat / maxH * 100
+  end
+  return nil
+end
+
+local function step(R, now)
+  -- 1. 過熱保護 (每輪都檢查，鎖存)
+  local pct = readHeat(R)
+  if not pct then
+    setOut(R, false)
+    setState(R, "讀取適配器失敗，已關閉紅石")
+    R.invNext = math.max(R.invNext, now + 1)
+    return
+  end
+  R.heatPct = pct
+  if pct >= SCRAM_HEAT and not R.scram then
+    R.scram = true
+    log("%s：熱度 %.1f%% 已達 %d%%，緊急停機並鎖定", R.name, pct, SCRAM_HEAT)
+  end
+  if R.scram then
+    setOut(R, false)
+    setState(R, "過熱鎖定 (排除後按 r 解除)")
+    R.invNext = math.max(R.invNext, now + 1)
+    return
+  end
+
+  -- 2. 庫存檢查 (到時間才做)
+  if now >= R.invNext then
+    local items = readInventory(R.tp, R.u.side, SLOTS)
+    local urgent, soon, wait = analyze(items)
+    if #urgent > 0 then
+      R.replacing = true
+      setOut(R, false)
+      if not R.stopAt then
+        R.stopAt = now
+        R.invNext = now + STOP_WAIT
+      elseif now - R.stopAt >= STOP_WAIT then
+        local ok, why = replaceSlots(R, urgent, soon, items)
+        if ok then
+          R.blocked, R.stopAt, R.invNext = nil, nil, now      -- 換完立刻重新檢查
+        else
+          if R.blocked ~= why then
+            R.blocked = why
+            log("%s：停機中，%s，%d 秒後重試", R.name, why, RETRY_WAIT)
+          end
+          R.invNext = now + RETRY_WAIT
+        end
+      else
+        R.invNext = R.stopAt + STOP_WAIT
+      end
+    else
+      R.replacing, R.stopAt, R.blocked = false, nil, nil
+      R.invNext = now + wait
+    end
+  end
+
+  -- 3. 輸出紅石
+  if R.replacing then
+    setOut(R, false)
+    setState(R, "換料停機")
+  else
+    setOut(R, true)
+    setState(R, "運轉中")
+  end
+end
+
+local function buildRuntime(cfg)
+  local list = {}
+  for i, u in ipairs(cfg.units) do
+    local name = u.name or ("反應爐" .. i)
+    local miss = {}
+    if not u.adapter then miss[#miss + 1] = "適配器" end
+    if not u.rs then miss[#miss + 1] = "紅石端口" end
+    if u.supply == nil or u.output == nil then miss[#miss + 1] = "容器面" end
+    if #miss > 0 then
+      log("%s (轉運器 %s 的 %s 面) 尚未設定完成：缺 %s，請執行 reactor_auto setup",
+        name, short(u.tp), sideName(u.side), table.concat(miss, "、"))
+    else
+      local R = { u = u, name = name, tp = getProxy(u.tp), ad = getProxy(u.adapter), rs = getProxy(u.rs) }
+      if R.tp and R.ad and R.rs then
+        R.invNext, R.scram, R.replacing = 0, false, false
+        list[#list + 1] = R
+      else
+        log("%s：元件離線 (轉運器=%s 適配器=%s 紅石=%s)，略過", name,
+          tostring(R.tp ~= nil), tostring(R.ad ~= nil), tostring(R.rs ~= nil))
+      end
+    end
+  end
+  return list
+end
+
+local function allOff(list)
+  for _, R in ipairs(list) do pcall(R.rs.setOutput, R.u.rsSide or DEFAULT_RS_SIDE, 0) end
+end
+
+local function run()
+  local cfg = loadCfg()
+  if discover(cfg) > 0 then
+    saveCfg(cfg)
+    log("發現新的轉運器 / 紅石端口，已預存；請執行 reactor_auto setup 完成設定")
+  end
+  local list = buildRuntime(cfg)
+  if #list == 0 then
+    print("沒有可運轉的反應爐。請先執行：reactor_auto setup")
+    return
+  end
+
+  local ok, err = pcall(function()
+    allOff(list)
+    log("啟動：%d 座反應爐，燃料=%s 冷卻=%s", #list, FUEL_NAME, COOLANT_NAME)
+    local lastDiscover, lastStatus = computer.uptime(), computer.uptime()
+    while true do
+      local now = computer.uptime()
+      local soonest = now + 1
+      for _, R in ipairs(list) do
+        local okStep, errStep = pcall(step, R, now)
+        if not okStep then
+          setOut(R, false)
+          R.invNext = now + RETRY_WAIT
+          log("%s：發生錯誤，已關閉紅石：%s", R.name, tostring(errStep))
+        end
+        soonest = math.min(soonest, R.invNext)
+      end
+
+      if now - lastDiscover >= DISCOVER_EVERY then
+        lastDiscover = now
+        if discover(cfg) > 0 then
+          saveCfg(cfg)
+          log("發現新的轉運器 / 紅石端口，已預存；請執行 reactor_auto setup 設定後重新啟動")
+        end
+      end
+      if now - lastStatus >= 60 then
+        lastStatus = now
+        for _, R in ipairs(list) do
+          log("%s：%s，熱度 %.1f%%", R.name, R.state or "?", R.heatPct or 0)
+        end
+      end
+
+      local wait = clamp(soonest - computer.uptime(), 0.1, 1)
+      local name, _, char = event.pull(wait)       -- Ctrl+Alt+C 會在這裡丟出 interrupted
+      if name == "key_down" and char == 114 then   -- r：解除過熱鎖定
+        for _, R in ipairs(list) do
+          if R.scram then
+            R.scram = false
+            R.invNext = 0
+            log("%s：已解除過熱鎖定", R.name)
+          end
+        end
+      end
+    end
+  end)
+  allOff(list)                                      -- 無論正常結束或出錯，都先關閉所有反應爐
+  if not ok and not tostring(err):find("interrupted") then
+    io.stderr:write("程式錯誤，已關閉所有反應爐：" .. tostring(err) .. "\n")
+  else
+    print("已停止，所有反應爐紅石已關閉。")
+  end
+end
+
+-- ================= 設定：共用功能 =================
+local function unitName(cfg, i) return cfg.units[i].name or ("反應爐" .. i) end
+
+local function unitStatus(u)
+  local miss = {}
+  if not u.adapter then miss[#miss + 1] = "適配器" end
+  if not u.rs then miss[#miss + 1] = "紅石端口" end
+  if u.supply == nil or u.output == nil then miss[#miss + 1] = "容器面" end
+  if #miss == 0 then return "已完成" end
+  return "待設定：缺 " .. table.concat(miss, "、")
+end
+
+local function freeAdapters(cfg, u)
+  local free = {}
+  for _, addr in ipairs(listComponents("reactor_chamber")) do
+    if not usedBy(cfg, "adapter", addr, u) then free[#free + 1] = addr end
+  end
+  return free
+end
+
+-- 自動比對：爐內冷卻單元的位置與熱量。成功回傳適配器位址；失敗回傳 nil, 原因
+local function autoMatchAdapter(cfg, u)
+  local tp = getProxy(u.tp)
+  if not tp then return nil, "轉運器離線，無法配對" end
+  local free = freeAdapters(cfg, u)
+  if #free == 0 then
+    return nil, "找不到可配對的適配器 (reactor_chamber)，請確認適配器已接到反應爐倉並連上電腦"
+  end
+  local mine = unitCells(tp, u.side)
+  if not next(mine) then return nil, "這座反應爐目前沒有冷卻單元，無法自動比對" end
+  local cands = {}
+  for _, addr in ipairs(free) do
+    local ad = getProxy(addr)
+    if ad and sameCells(mine, adapterCells(ad)) then cands[#cands + 1] = addr end
+  end
+  if #cands == 1 then return cands[1] end
+  if #cands > 1 then return nil, "有 " .. #cands .. " 個適配器的內容相同，無法自動區分" end
+  return nil, "沒有適配器與這座反應爐的冷卻單元吻合"
+end
+
+-- 標記物品法 (1/2)：選一個空格並記錄各適配器目前在該格的狀態
+local function markerPrepare(u, free)
+  local tp = getProxy(u.tp)
+  if not tp then return nil, "轉運器離線" end
+  local items = readInventory(tp, u.side, SLOTS)
+  local slot
+  for i = SLOTS, 1, -1 do
+    if not items[i].name then slot = i break end
+  end
+  if not slot then return nil, "這座反應爐沒有空格，請先取出任一物品再重試" end
+  local cx, cy = (slot - 1) % GRID_W, math.floor((slot - 1) / GRID_W)
+  local before = {}
+  for _, addr in ipairs(free) do
+    local ad = getProxy(addr)
+    local ok, info = pcall(ad.getSlotInfo, cx, cy)
+    before[addr] = ok and type(info) == "table" and info.item ~= nil
+  end
+  return { slot = slot, cx = cx, cy = cy, before = before }
+end
+
+-- 標記物品法 (2/2)：玩家放入冷卻單元後，看哪個適配器多出一顆
+local function markerCheck(u, free, st)
+  local tp = getProxy(u.tp)
+  if not tp then return nil, "轉運器離線" end
+  local v = tp.getStackInSlot(u.side, st.slot)
+  if not (type(v) == "table" and v.name and v.name:find("Coolantcell", 1, true)) then
+    return nil, "轉運器沒有在第 " .. st.slot .. " 格看到冷卻單元"
+  end
+  local hits = {}
+  for _, addr in ipairs(free) do
+    local ad = getProxy(addr)
+    local ok, info = pcall(ad.getSlotInfo, st.cx, st.cy)
+    if ok and type(info) == "table" and info.item ~= nil and not st.before[addr] then
+      hits[#hits + 1] = addr
+    end
+  end
+  if #hits == 1 then return hits[1] end
+  return nil, "無法判斷 (有 " .. #hits .. " 個適配器出現變化)"
+end
+
+-- 全自動標記：反應爐裡沒有冷卻單元可比對時，自己從備品箱拿一顆放進空格，
+-- 看哪個適配器看到它，然後把它放回去。回傳 適配器位址 或 nil, 原因；第三個值是「沒能放回去的格號」
+local function autoMarker(cfg, u)
+  local tp = getProxy(u.tp)
+  if not tp then return nil, "轉運器離線" end
+  local free = freeAdapters(cfg, u)
+  if #free == 0 then return nil, "找不到可配對的適配器 (reactor_chamber)" end
+
+  -- 找一顆冷卻單元當標記：優先備品箱，其次轉運器其他面的容器
+  local order = {}
+  if u.supply ~= nil then order[#order + 1] = u.supply end
+  for sd = 0, 5 do
+    if sd ~= u.side and sd ~= u.supply and (tp.getInventorySize(sd) or 0) > 0
+       and tp.getInventoryName(sd) ~= "blockReactorChamber" then
+      order[#order + 1] = sd
+    end
+  end
+  local srcSide, srcSlot
+  for _, sd in ipairs(order) do
+    local size = tp.getInventorySize(sd) or 0
+    local items = readInventory(tp, sd, size)
+    for i = 1, size do
+      if items[i].name == COOLANT_NAME then srcSide, srcSlot = sd, i break end
+    end
+    if srcSide then break end
+  end
+  if not srcSide then return nil, "備品箱裡找不到冷卻單元可供標記" end
+
+  local st, err = markerPrepare(u, free)
+  if not st then return nil, err end
+  if moved(tp.transferItem(srcSide, u.side, 1, srcSlot, st.slot)) < 1 then
+    return nil, "無法把冷卻單元放進反應爐"
+  end
+  os.sleep(0.3)
+  local addr, why = markerCheck(u, free, st)
+  -- 無論成功與否，都把冷卻單元放回去
+  local back = moved(tp.transferItem(u.side, srcSide, 1, st.slot)) >= 1
+  return addr, why, (not back) and st.slot or nil
+end
+
+-- 先自動比對，不行再自動標記。回傳 適配器位址 或 nil, 原因；第三個值是「沒能放回去的格號」
+local function autoPairAdapter(cfg, u)
+  local addr, why = autoMatchAdapter(cfg, u)
+  if addr then return addr end
+  local a2, w2, left = autoMarker(cfg, u)
+  if a2 then return a2, nil, left end
+  return nil, tostring(why) .. "；自動標記也失敗：" .. tostring(w2), left
+end
+
+-- 自動測試：對每個紅石端口 (u.rsSide 面) 輸出訊號，看哪個讓適配器回報「反應爐啟動」
+local function autoTestRedstone(cfg, u)
+  local ad = getProxy(u.adapter)
+  if not ad then return nil, "尚未配對適配器" end
+  local ok0, active0 = pcall(ad.producesEnergy)
+  if not ok0 then return nil, "無法讀取適配器" end
+  if active0 then return nil, "反應爐目前已經有紅石訊號，無法自動測試 (請先移除其他訊號來源)" end
+  local side = u.rsSide or DEFAULT_RS_SIDE
+  local found = {}
+  for _, addr in ipairs(listComponents("redstone")) do
+    local p = getProxy(addr)
+    if p and not usedBy(cfg, "rs", addr, u) then
+      pcall(p.setOutput, side, 15)
+      os.sleep(0.5)
+      local ok, active = pcall(ad.producesEnergy)
+      pcall(p.setOutput, side, 0)
+      if ok and active then found[#found + 1] = addr end
+    end
+  end
+  os.sleep(0.2)
+  if #found == 1 then return found[1] end
+  if #found == 0 then return nil, "沒有任何紅石端口 (朝 " .. sideName(side) .. ") 能啟動這座反應爐" end
+  return nil, "有 " .. #found .. " 個紅石端口都能啟動，無法區分"
+end
+
+local function redstoneList(cfg)
+  local list, online = {}, {}
+  for addr in pairs(cfg.redstones) do list[#list + 1] = addr end
+  table.sort(list)
+  for _, addr in ipairs(listComponents("redstone")) do online[addr] = true end
+  return list, online
+end
+
+-- ================= 設定：觸控介面 =================
+local SIDE_LONG = { [0] = "下 (bottom)", "上 (top)", "北 (north)", "南 (south)", "西 (west)", "東 (east)" }
+local SIDE_SHORT = { [0] = "下", "上", "北", "南", "西", "東" }
+
+local function setupUI(cfg)
+  local unicode = require("unicode")
+  local gpu = component.gpu
+  local mw, mh = gpu.maxResolution()
+  pcall(gpu.setResolution, math.min(80, mw), math.min(25, mh))
+  local W, H = gpu.getResolution()
+
+  local COL = { bg = 0x111111, head = 0x004488, btn = 0x2d5a87, ok = 0x007733,
+                warn = 0xAA6600, bad = 0xAA2222, dim = 0x888888, txt = 0xFFFFFF, hint = 0x55CCFF }
+  local buttons = {}
+
+  local function fit(s, w)
+    s = tostring(s)
+    while unicode.len(s) > 0 and unicode.wlen(s) > w do
+      s = unicode.sub(s, 1, unicode.len(s) - 1)
+    end
+    return s
+  end
+
+  local function put(x, y, s, fg)
+    gpu.setBackground(COL.bg)
+    gpu.setForeground(fg or COL.txt)
+    gpu.set(x, y, fit(s, W - x + 1))
+  end
+
+  local function button(x, y, w, h, label, bg, fn)
+    gpu.setBackground(bg)
+    gpu.setForeground(COL.txt)
+    gpu.fill(x, y, w, h, " ")
+    local lab = fit(label, w)
+    gpu.set(x + math.max(0, math.floor((w - unicode.wlen(lab)) / 2)), y + math.floor(h / 2), lab)
+    gpu.setBackground(COL.bg)
+    buttons[#buttons + 1] = { x1 = x, y1 = y, x2 = x + w - 1, y2 = y + h - 1, fn = fn }
+  end
+
+  local function newScreen(title)
+    buttons = {}
+    gpu.setBackground(COL.bg)
+    gpu.setForeground(COL.txt)
+    gpu.fill(1, 1, W, H, " ")
+    gpu.setBackground(COL.head)
+    gpu.fill(1, 1, W, 1, " ")
+    gpu.set(2, 1, fit(title, W - 2))
+    gpu.setBackground(COL.bg)
+  end
+
+  -- 等待觸控並執行被點到的按鈕；回傳該按鈕函式的回傳值 (nil = 繼續停留在此頁)
+  local function waitTouch()
+    while true do
+      local name, _, x, y = event.pull("touch")
+      if name == "touch" then
+        for i = #buttons, 1, -1 do
+          local b = buttons[i]
+          if x >= b.x1 and x <= b.x2 and y >= b.y1 and y <= b.y2 then return b.fn() end
+        end
+      end
+    end
+  end
+
+  -- 反覆重畫頁面，直到某個按鈕回傳非 nil 的值
+  local function loop(draw)
+    while true do
+      buttons = {}
+      draw()
+      local r = waitTouch()
+      if r ~= nil then return r end
+    end
+  end
+
+  local function msg(lines, title)
+    loop(function()
+      newScreen(title or "訊息")
+      for i, l in ipairs(lines) do put(3, 2 + i, l) end
+      button(W - 14, H - 2, 12, 1, "[ 確定 ]", COL.btn, function() return true end)
+    end)
+  end
+
+  local function confirm(lines, title)
+    return loop(function()
+      newScreen(title or "確認")
+      for i, l in ipairs(lines) do put(3, 2 + i, l) end
+      button(3, H - 2, 12, 1, "[ 確定 ]", COL.ok, function() return true end)
+      button(17, H - 2, 12, 1, "[ 取消 ]", COL.warn, function() return false end)
+    end)
+  end
+
+  -- 選擇一個面，回傳 0~5；取消回傳 -1
+  local function pickSide(title, current)
+    return loop(function()
+      newScreen(title)
+      put(3, 3, "點選一個面 (目前：" .. sideName(current) .. ")")
+      for s = 0, 5 do
+        button(3 + (s % 3) * 25, 5 + math.floor(s / 3) * 4, 23, 3, SIDE_LONG[s],
+          s == current and COL.ok or COL.btn, function() return s end)
+      end
+      button(3, H - 2, 12, 1, "[ 取消 ]", COL.warn, function() return -1 end)
+    end)
+  end
+
+  -- 分頁工具：回傳每頁筆數與總頁數
+  local function paging(count, firstY, footerY, step)
+    local per = math.max(1, math.floor((footerY - firstY) / step))
+    return per, math.max(1, math.ceil(count / per))
+  end
+
+  local function pagerButtons(page, pages, setPage)
+    if pages > 1 then
+      button(W - 14, H - 2, 5, 1, "[<]", COL.btn, function() setPage(math.max(1, page - 1)) end)
+      put(W - 8, H - 2, string.format("%d/%d", page, pages), COL.dim)
+      button(W - 4, H - 2, 5, 1, "[>]", COL.btn, function() setPage(math.min(pages, page + 1)) end)
+    end
+  end
+
+  -- ---------- 配對適配器 ----------
+  local function markerFlow(u, free)
+    local st, err = markerPrepare(u, free)
+    if not st then msg({ err }) return nil end
+    local go = loop(function()
+      newScreen("標記物品法")
+      put(3, 3, string.format("請在「轉運器%s的%s面」那座反應爐的第 %d 格放入一顆冷卻單元。", short(u.tp), sideName(u.side), st.slot))
+      put(3, 4, string.format("(第 %d 列第 %d 行，目前是空格。其他反應爐請不要動。)", st.cy + 1, st.cx + 1))
+      button(3, H - 2, 16, 1, "[ 我放好了 ]", COL.ok, function() return true end)
+      button(21, H - 2, 12, 1, "[ 取消 ]", COL.warn, function() return false end)
+    end)
+    if not go then return nil end
+    local addr, why = markerCheck(u, free, st)
+    if addr then
+      u.adapter = addr
+      msg({ "配對成功：適配器 " .. short(addr), "請把剛放入的冷卻單元取出來。" })
+      return "done"
+    end
+    msg({ why })
+    return nil
+  end
+
+  local function adapterPage(u, name)
+    local addr, why, left = autoPairAdapter(cfg, u)
+    if left then
+      msg({ "標記用的冷卻單元沒能放回備品箱，", "請手動取出反應爐第 " .. left .. " 格的冷卻單元。" }, "請注意")
+    end
+    if addr then
+      u.adapter = addr
+      msg({ "自動配對成功：適配器 " .. short(addr) }, "配對適配器")
+      return
+    end
+    local note = why
+    local page = 1
+    loop(function()
+      newScreen("配對適配器 — " .. name)
+      put(3, 3, "自動比對失敗：" .. tostring(note), COL.warn)
+      put(3, 5, "可改用「標記物品法」，或從下面清單手動選擇：", COL.dim)
+      local free = freeAdapters(cfg, u)
+      local per, pages = paging(#free, 6, H - 3, 2)
+      page = clamp(page, 1, pages)
+      for k = 1, per do
+        local addr2 = free[(page - 1) * per + k]
+        if addr2 then
+          button(3, 6 + (k - 1) * 2, 40, 1, "選擇 適配器 " .. short(addr2), COL.btn, function()
+            u.adapter = addr2
+            return "done"
+          end)
+        end
+      end
+      if #free == 0 then put(3, 6, "(沒有可用的適配器)", COL.bad) end
+      button(3, H - 2, 14, 1, "[ 重新比對 ]", COL.btn, function()
+        local a, w, lf = autoPairAdapter(cfg, u)
+        if lf then msg({ "請手動取出反應爐第 " .. lf .. " 格的冷卻單元。" }, "請注意") end
+        if a then u.adapter = a; msg({ "自動配對成功：適配器 " .. short(a) }); return "done" end
+        note = w
+      end)
+      button(19, H - 2, 18, 1, "[ 標記物品法 ]", COL.btn, function() return markerFlow(u, free) end)
+      button(39, H - 2, 10, 1, "[ 返回 ]", COL.warn, function() return "back" end)
+      pagerButtons(page, pages, function(p) page = p end)
+    end)
+  end
+
+  -- ---------- 紅石端口 ----------
+  local function redstonePage(u, name)
+    local side = u.rsSide or DEFAULT_RS_SIDE
+    local page = 1
+    loop(function()
+      newScreen("選擇紅石端口 — " .. name)
+      put(3, 3, "輸出面 (預設朝下)：")
+      for s = 0, 5 do
+        button(23 + s * 8, 3, 7, 1, SIDE_SHORT[s], s == side and COL.ok or COL.btn, function() side = s end)
+      end
+      put(3, 5, "搜尋到的紅石端口 (點選即指派給這座反應爐)：", COL.dim)
+      local list, online = redstoneList(cfg)
+      local per, pages = paging(#list, 6, H - 3, 2)
+      page = clamp(page, 1, pages)
+      for k = 1, per do
+        local addr = list[(page - 1) * per + k]
+        if addr then
+          local owner = usedBy(cfg, "rs", addr, u)
+          local label = string.format("%s %s%s", short(addr), online[addr] and "" or "(離線) ",
+            owner and ("— 已被 " .. (owner.name or owner.id) .. " 使用") or "")
+          button(3, 6 + (k - 1) * 2, W - 4, 1, label, owner and COL.dim or COL.btn, function()
+            u.rs, u.rsSide = addr, side
+            return "done"
+          end)
+        end
+      end
+      if #list == 0 then put(3, 6, "(沒有搜尋到任何紅石端口)", COL.bad) end
+      button(3, H - 2, 14, 1, "[ 自動測試 ]", COL.btn, function()
+        u.rsSide = side
+        local addr, why = autoTestRedstone(cfg, u)
+        if addr then
+          u.rs = addr
+          msg({ "自動測試成功：紅石端口 " .. short(addr), "輸出面：" .. sideName(side) })
+          return "done"
+        end
+        msg({ "自動測試失敗：" .. tostring(why), "請改用手動點選。" })
+      end)
+      button(19, H - 2, 10, 1, "[ 返回 ]", COL.warn, function() return "back" end)
+      pagerButtons(page, pages, function(p) page = p end)
+    end)
+  end
+
+  -- ---------- 單座反應爐 ----------
+  local function unitPage(i)
+    local u = cfg.units[i]
+    local testOn = false
+    local function setTest(on)
+      local p = getProxy(u.rs)
+      if p then pcall(p.setOutput, u.rsSide or DEFAULT_RS_SIDE, on and 15 or 0) end
+      testOn = on
+    end
+    loop(function()
+      local name = unitName(cfg, i)
+      newScreen(string.format("%s — 轉運器 %s 的 %s 面", name, short(u.tp), sideName(u.side)))
+      local done = unitStatus(u) == "已完成"
+      put(3, 3, "狀態：" .. unitStatus(u), done and COL.ok or COL.warn)
+
+      local function row(y, label, value, btnLabel, fn)
+        put(3, y, label, COL.dim)
+        put(16, y, value)
+        button(W - 17, y, 14, 1, btnLabel, COL.btn, fn)
+      end
+      row(5, "適配器：", u.adapter and short(u.adapter) or "(未配對)", "[ 配對 ]", function()
+        adapterPage(u, name)
+      end)
+      row(7, "紅石端口：", u.rs and (short(u.rs) .. " 的 " .. sideName(u.rsSide) .. " 面") or "(未選擇)", "[ 選擇 ]", function()
+        redstonePage(u, name)
+      end)
+      row(9, "備品箱：", u.supply ~= nil and (sideName(u.supply) .. " 面") or "(未設定)", "[ 變更 ]", function()
+        local s = pickSide("備品箱 (放新燃料棒與新冷卻單元) 在轉運器的哪一面？", u.supply)
+        if s >= 0 then u.supply = s end
+      end)
+      row(11, "回收箱：", u.output ~= nil and (sideName(u.output) .. " 面") or "(未設定)", "[ 變更 ]", function()
+        local s = pickSide("回收箱 (放換下來的舊物) 在轉運器的哪一面？", u.output)
+        if s >= 0 then u.output = s end
+      end)
+      put(3, 13, "備品箱與回收箱是同一個容器 (例如 ME 介面)？", COL.dim)
+      button(W - 17, 13, 14, 1, "[ 設為相同 ]", COL.btn, function()
+        if u.supply ~= nil then u.output = u.supply
+        elseif u.output ~= nil then u.supply = u.output end
+      end)
+      put(3, 15, "測試紅石輸出 (確認反應爐有啟動)：", COL.dim)
+      button(W - 17, 15, 14, 1, testOn and "[ 關閉輸出 ]" or "[ 開啟輸出 ]", testOn and COL.bad or COL.btn, function()
+        if not u.rs then msg({ "請先選擇紅石端口。" }) return end
+        if not getProxy(u.rs) then msg({ "這個紅石端口目前離線。" }) return end
+        setTest(not testOn)
+      end)
+      button(3, H - 2, 12, 1, "[ 返回 ]", COL.warn, function() return "back" end)
+    end)
+    if testOn then setTest(false) end
+  end
+
+  -- ---------- 主頁 ----------
+  local page = 1
+  return loop(function()
+    newScreen("反應爐設定")
+    put(3, 3, "點選反應爐進行設定。搜尋到的新轉運器 / 紅石端口會自動預存在這裡。", COL.dim)
+    local per, pages = paging(#cfg.units, 4, H - 3, 2)
+    page = clamp(page, 1, pages)
+    if #cfg.units == 0 then put(3, 5, "(尚未搜尋到任何接了六倉反應爐的轉運器，請確認接線後按「重新搜尋」)", COL.bad) end
+    for k = 1, per do
+      local i = (page - 1) * per + k
+      local u = cfg.units[i]
+      if u then
+        local label = string.format("%s  轉運器%s的%s面  %s", unitName(cfg, i), short(u.tp), sideName(u.side), unitStatus(u))
+        button(3, 4 + (k - 1) * 2, W - 4, 1, label, unitStatus(u) == "已完成" and COL.ok or COL.warn, function()
+          unitPage(i)
+          saveCfg(cfg)
+        end)
+      end
+    end
+    button(3, H - 2, 14, 1, "[ 重新搜尋 ]", COL.btn, function()
+      local n = discover(cfg)
+      saveCfg(cfg)
+      msg({ "搜尋完成，新增 " .. n .. " 個項目。" })
+    end)
+    button(19, H - 2, 16, 1, "[ 儲存並離開 ]", COL.ok, function()
+      saveCfg(cfg)
+      return "save"
+    end)
+    button(37, H - 2, 16, 1, "[ 不儲存離開 ]", COL.bad, function()
+      if confirm({ "確定要離開嗎？這次的變更不會儲存。" }) then return "quit" end
+    end)
+    pagerButtons(page, pages, function(p) page = p end)
+  end)
+end
+
+-- ================= 設定：文字介面 (沒有螢幕時的備用方案) =================
+local function ask(prompt)
+  io.write(prompt)
+  local s = io.read()
+  if s == nil then return nil end
+  return trim(s)
+end
+
+local function parseSide(str, default)
+  if str == nil or str == "" then return default end
+  local n = tonumber(str)
+  if n and n >= 0 and n <= 5 then return math.floor(n) end
+  local v = sides[str]
+  if type(v) == "number" then return v end
+  return nil
+end
+
+local function setupText(cfg)
+  local function pairAdapterText(u)
+    local addr, why, left = autoPairAdapter(cfg, u)
+    if left then print("請手動取出反應爐第 " .. left .. " 格的冷卻單元。") end
+    if addr then
+      u.adapter = addr
+      print("自動配對成功：適配器 " .. short(addr))
+      return
+    end
+    print("自動配對失敗：" .. tostring(why))
+    local free = freeAdapters(cfg, u)
+    while true do
+      print("m) 標記物品法  l) 從清單手動選擇  b) 返回")
+      local c = ask("> ")
+      if c == nil or c == "b" then return end
+      if c == "m" then
+        local st, err = markerPrepare(u, free)
+        if not st then
+          print(err)
+        else
+          print(string.format("請在該反應爐的第 %d 格放入一顆冷卻單元", st.slot))
+          ask("放好後按 Enter：")
+          local a, w = markerCheck(u, free, st)
+          if a then u.adapter = a; print("配對成功：適配器 " .. short(a) .. "，請取出冷卻單元。") return end
+          print(w)
+        end
+      elseif c == "l" then
+        for i, a in ipairs(free) do print(string.format("  %d) 適配器 %s", i, short(a))) end
+        local n = tonumber(ask("編號：") or "")
+        if n and free[n] then u.adapter = free[n] return end
+        print("無效的編號。")
+      end
+    end
+  end
+
+  local function chooseRedstoneText(u)
+    local list, online = redstoneList(cfg)
+    for i, addr in ipairs(list) do
+      local owner = usedBy(cfg, "rs", addr, u)
+      print(string.format("  %d) %s %s%s", i, short(addr), online[addr] and "" or "(離線) ",
+        owner and ("— 已被 " .. (owner.name or owner.id) .. " 使用") or ""))
+    end
+    print("輸入編號選擇；a 自動測試；b 返回")
+    local c = ask("> ")
+    if c == "a" then
+      local addr, why = autoTestRedstone(cfg, u)
+      if addr then u.rs = addr; print("自動測試成功：" .. short(addr)) else print("自動測試失敗：" .. tostring(why)) end
+    elseif tonumber(c or "") and list[tonumber(c)] then
+      local s = parseSide(ask("輸出面 (預設 bottom) > "), DEFAULT_RS_SIDE)
+      if s then u.rs, u.rsSide = list[tonumber(c)], s end
+    end
+  end
+
+  while true do
+    print("\n===== 反應爐設定 =====")
+    for i, u in ipairs(cfg.units) do
+      print(string.format("  %d) %s  轉運器 %s 的 %s 面  —  %s", i, unitName(cfg, i), short(u.tp), sideName(u.side), unitStatus(u)))
+    end
+    print("輸入編號設定；r 重新搜尋；s 儲存並離開；q 不儲存離開")
+    local c = ask("> ")
+    if c == nil or c == "q" then print("未儲存。") return
+    elseif c == "s" then saveCfg(cfg) print("已儲存。") return
+    elseif c == "r" then discover(cfg) saveCfg(cfg)
+    else
+      local n = tonumber(c)
+      local u = n and cfg.units[n]
+      if u then
+        while true do
+          print(string.format("\n[%s] 1) 配對適配器(%s) 2) 紅石端口(%s 面 %s) 3) 容器面(%s/%s) b) 返回",
+            unitName(cfg, n), short(u.adapter), short(u.rs), sideName(u.rsSide), sideName(u.supply), sideName(u.output)))
+          local k = ask("> ")
+          if k == nil or k == "b" then break end
+          if k == "1" then pairAdapterText(u)
+          elseif k == "2" then chooseRedstoneText(u)
+          elseif k == "3" then
+            local s = parseSide(ask("備品箱面 (0下 1上 2北 3南 4西 5東) > "), nil)
+            local o = parseSide(ask("回收箱面 > "), nil)
+            if s ~= nil and o ~= nil then u.supply, u.output = s, o end
+          end
+        end
+        saveCfg(cfg)
+      end
+    end
+  end
+end
+
+local function setup(mode)
+  local cfg = loadCfg()
+  local added = discover(cfg)
+  saveCfg(cfg)
+  local useUI = mode ~= "text" and component.isAvailable("gpu") and component.isAvailable("screen")
+  if useUI then
+    local ok, err = pcall(setupUI, cfg)
+    for _, u in ipairs(cfg.units) do                 -- 離開前確保測試輸出都已關閉
+      local p = getProxy(u.rs)
+      if p then pcall(p.setOutput, u.rsSide or DEFAULT_RS_SIDE, 0) end
+    end
+    pcall(function() require("term").clear() end)
+    if not ok and not tostring(err):find("interrupted") then
+      io.stderr:write("設定介面發生錯誤：" .. tostring(err) .. "\n")
+    end
+  else
+    if added > 0 then print("搜尋到 " .. added .. " 個新項目，已預存。") end
+    setupText(cfg)
+  end
+end
+
+-- ---------- 進入點 ----------
+local args = { ... }
+if args[1] == "setup" then setup(args[2]) else run() end
