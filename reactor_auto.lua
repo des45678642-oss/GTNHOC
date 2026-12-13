@@ -271,6 +271,7 @@ end
 -- ---------- 執行期 ----------
 local function analyze(items, fuel, RATE)
   local urgent, soon, wait = {}, {}, MAX_WAIT
+  local info = { maxCool = 0 }                      -- 給畫面用：最熱冷卻單元 / 預計換料秒數 / 燃料燃燒進度
   for i = 1, SLOTS do
     local v = items[i] or {}
     local rate = RATE[i]
@@ -281,12 +282,17 @@ local function analyze(items, fuel, RATE)
       else
         if dmg >= BATCH_AT then soon[#soon + 1] = i end
         wait = math.min(wait, (SWAP_AT - dmg) / rate - 3)
+        local eta = (SWAP_AT - dmg) / rate
+        if not info.eta or eta < info.eta then info.eta = eta end
       end
+      if v.name == COOLANT_NAME then info.maxCool = math.max(info.maxCool, dmg) end
     elseif v.name ~= fuel then                -- 燃料棒格
       urgent[#urgent + 1] = i
+    elseif not info.fuelPct then                   -- 同種燃料燃燒時間相同，只要看其中一根
+      info.fuelPct = (v.damage or 0) / ((v.maxDamage and v.maxDamage > 0) and v.maxDamage or 100) * 100
     end
   end
-  return urgent, soon, clamp(wait, MIN_WAIT, MAX_WAIT)
+  return urgent, soon, clamp(wait, MIN_WAIT, MAX_WAIT), info
 end
 
 local function scanStock(R)
@@ -380,6 +386,11 @@ local function step(R, now)
     return
   end
   R.heatPct = pct
+  local okEu, eu = pcall(function() return R.ad.getReactorEUOutput() end)
+  if not (okEu and type(eu) == "number") then
+    okEu, eu = pcall(function() return R.ad.getReactorEnergyOutput() end)
+  end
+  R.eu = (okEu and type(eu) == "number") and eu or nil
   if pct >= SCRAM_HEAT and not R.scram then
     R.scram = true
     log("%s：熱度 %.1f%% 已達 %d%%，緊急停機並鎖定", R.name, pct, SCRAM_HEAT)
@@ -402,7 +413,9 @@ local function step(R, now)
   -- 2. 庫存檢查 (到時間才做)
   if now >= R.invNext then
     local items = readInventory(R.tp, R.u.side, SLOTS)
-    local urgent, soon, wait = analyze(items, R.fuel, R.rate)
+    local urgent, soon, wait, info = analyze(items, R.fuel, R.rate)
+    info.t = now
+    R.info = info
     if #urgent > 0 then
       R.replacing = true
       setOut(R, false)
@@ -1013,7 +1026,7 @@ local function app(openSetup)
   local gui = component.isAvailable("gpu") and component.isAvailable("screen")
   GUI = gui
   local list = buildRuntime(cfg)
-  local running, needClear, lastSig = true, true, nil
+  local running, needClear, lastSig, detail = true, true, nil, false
 
   local gpu, unicode, W, H
   local COL = { bg = 0x111111, head = 0x004488, btn = 0x2d5a87, ok = 0x007733, warn = 0xAA6600,
@@ -1074,8 +1087,9 @@ local function app(openSetup)
     local rows = {}
     for _, R in ipairs(list) do
       rows[#rows + 1] = string.format("%s|%s|%.1f|%s", R.name, R.state or "?", R.heatPct or -1, tostring(R.enabled))
+      if detail then rows[#rows + 1] = string.format("%s|%s|%s", tostring(R.eu), R.info and string.format("%.0f/%.0f", R.info.fuelPct or -1, R.info.maxCool) or "-", R.info and R.info.eta and math.floor(R.info.eta - (computer.uptime() - (R.info.t or 0))) or "-") end
     end
-    local sig = table.concat(rows, ";") .. "#" .. #LOGS .. "#" .. #cfg.units
+    local sig = table.concat(rows, ";") .. "#" .. #LOGS .. "#" .. #cfg.units .. tostring(detail)
     if sig == lastSig and not needClear then return end
     lastSig = sig
     buttons = {}
@@ -1097,6 +1111,22 @@ local function app(openSetup)
         local state = R.state or "?"
         local fg = COL.txt
         if R.scram then fg = COL.bad elseif R.replacing then fg = COL.warn elseif not R.enabled then fg = COL.dim end
+        if detail then
+          local info = R.info
+          local eta = info and info.eta and (info.eta - (computer.uptime() - (info.t or 0)))
+          local function fmtEta(e)
+            if not e then return "--" end
+            e = math.max(0, e)
+            if e >= 60 then return string.format("%d分%02d秒", math.floor(e / 60), math.floor(e % 60)) end
+            return string.format("%d秒", e)
+          end
+          put(5, y + 1, string.format("輸出 %s EU/t   燃料燃燒 %s   最熱冷卻 %s   預計換料 %s",
+            R.eu and string.format("%d", R.eu) or "--",
+            info and info.fuelPct and string.format("%.0f%%", info.fuelPct) or "--",
+            info and string.format("%.0f%%", info.maxCool) or "--", fmtEta(eta)), COL.dim, W - 5)
+        else
+          put(5, y + 1, "", COL.dim, W - 5)
+        end
         put(3, y, R.name, COL.txt, 14)
         put(18, y, state, fg, 34)
         put(53, y, pct and string.format("熱度 %5.1f%%", pct) or "熱度  --", pct and pct >= 60 and COL.warn or COL.txt, 14)
@@ -1124,6 +1154,7 @@ local function app(openSetup)
     button(28, H, 12, "[ 解除鎖定 ]", COL.btn, unlock)
     button(41, H, 8, "[ 設定 ]", COL.btn, enterSetup)
     button(50, H, 8, "[ 離開 ]", COL.warn, function() running = false end)
+    button(59, H, 8, detail and "[ 簡易 ]" or "[ 詳細 ]", COL.btn, function() detail = not detail; needClear = true end)
   end
 
   local ok, err = pcall(function()
