@@ -1108,7 +1108,12 @@ local function setupUI(cfg, hook)
   local page = 1
   return loop(function()
     newScreen("反應爐設定")
-    put(3, 3, "點選反應爐進行設定。搜尋到的新轉運器 / 紅石端口會自動預存在這裡。", COL.dim)
+    put(3, 3, "點選反應爐進行設定。", COL.dim)
+    local logOn = cfg.statusLog ~= false
+    button(W - 26, 3, 24, 1, logOn and "[ 60秒狀態記錄：開 ]" or "[ 60秒狀態記錄：關 ]", logOn and COL.ok or COL.dim, function()
+      cfg.statusLog = not logOn
+      saveCfg(cfg)
+    end)
     local per, pages = paging(#cfg.units, 4, H - 3, 2)
     page = clamp(page, 1, pages)
     if #cfg.units == 0 then put(3, 5, "(尚未搜尋到任何接了六倉反應爐的轉運器，請確認接線後按「重新搜尋」)", COL.bad) end
@@ -1328,8 +1333,12 @@ local function app(openSetup)
     end
     if now - lastStatus >= 60 then
       lastStatus = now
+      if cfg.statusLog == false then
+        -- 已在設定中關閉 60 秒狀態記錄
+      else
       for _, R in ipairs(list) do log("%s：%s，熱度 %.1f%%", R.name, R.state or "?", R.heatPct or 0) end
       log("效能：%s", perfText())
+      end
     end
     return soonest
   end
