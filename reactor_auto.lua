@@ -1086,7 +1086,8 @@ local function app(openSetup)
   local function draw()
     local rows = {}
     for _, R in ipairs(list) do
-      rows[#rows + 1] = string.format("%s|%s|%.1f|%s", R.name, R.state or "?", R.heatPct or -1, tostring(R.enabled))
+      rows[#rows + 1] = string.format("%s|%s|%.1f|%s|%.0f", R.name, R.state or "?", R.heatPct or -1, tostring(R.enabled),
+        (R.info and R.info.fuelPct) or -1)
       if detail then rows[#rows + 1] = string.format("%s|%s|%s", tostring(R.eu), R.info and string.format("%.0f/%.0f", R.info.fuelPct or -1, R.info.maxCool) or "-", R.info and R.info.eta and math.floor(R.info.eta - (computer.uptime() - (R.info.t or 0))) or "-") end
     end
     local sig = table.concat(rows, ";") .. "#" .. #LOGS .. "#" .. #cfg.units .. tostring(detail)
@@ -1120,16 +1121,17 @@ local function app(openSetup)
             if e >= 60 then return string.format("%.0f分%02.0f秒", math.floor(e / 60), math.floor(e % 60)) end
             return string.format("%.0f秒", e)
           end
-          put(5, y + 1, string.format("輸出 %s EU/t   燃料燃燒 %s   最熱冷卻 %s   預計換料 %s",
+          put(5, y + 1, string.format("熱度 %s   輸出 %s EU/t   最熱冷卻 %s   預計換料 %s",
+            pct and string.format("%.1f%%", pct) or "--",
             R.eu and string.format("%.0f", R.eu) or "--",
-            info and info.fuelPct and string.format("%.0f%%", info.fuelPct) or "--",
             info and string.format("%.0f%%", info.maxCool) or "--", fmtEta(eta)), COL.dim, W - 5)
         else
           put(5, y + 1, "", COL.dim, W - 5)
         end
         put(3, y, R.name, COL.txt, 14)
         put(18, y, state, fg, 34)
-        put(53, y, pct and string.format("熱度 %5.1f%%", pct) or "熱度  --", pct and pct >= 60 and COL.warn or COL.txt, 14)
+        local prog = R.info and R.info.fuelPct
+        put(53, y, prog and string.format("進度 %3.0f%%", prog) or "進度  --", COL.txt, 14)
         if R.scram then
           button(W - 12, y, 10, "[ 鎖定 ]", COL.bad, function() end)
         elseif R.enabled then
