@@ -882,6 +882,34 @@ local function setupUI(cfg, hook)
     end)
   end
 
+  -- ---------- 刪除已移除 (離線) 的紅石端口 ----------
+  local function deleteRedstone(addr)
+    local owner = usedBy(cfg, "rs", addr, nil)
+    if owner then
+      if not confirm({ "這個紅石端口目前指派給「" .. (owner.name or owner.id) .. "」。",
+                       "刪除後該設定會被清空，需要重新選擇。" }, "刪除紅石端口") then return end
+      if owner.rs == addr then owner.rs, owner.rsSide = nil, nil end
+      if cfg.gas and cfg.gas.rs == addr then cfg.gas.rs, cfg.gas.rsSide = nil, nil end
+    end
+    cfg.redstones[addr] = nil
+  end
+
+  local function deleteOfflineRedstones()
+    local _, online = redstoneList(cfg)
+    local n = 0
+    for addr in pairs(cfg.redstones) do if not online[addr] then n = n + 1 end end
+    if n == 0 then msg({ "沒有離線的紅石端口。" }) return end
+    if not confirm({ "將刪除 " .. n .. " 個離線 (已移除) 的紅石端口。",
+                     "若有被指派使用，該設定也會一併清空。" }, "清除離線紅石端口") then return end
+    for addr in pairs(cfg.redstones) do
+      if not online[addr] then
+        if cfg.gas and cfg.gas.rs == addr then cfg.gas.rs, cfg.gas.rsSide = nil, nil end
+        for _, u in ipairs(cfg.units) do if u.rs == addr then u.rs, u.rsSide = nil, nil end end
+        cfg.redstones[addr] = nil
+      end
+    end
+  end
+
   -- ---------- 紅石端口 ----------
   local function redstonePage(u, name)
     local side = u.rsSide or DEFAULT_RS_SIDE
@@ -902,10 +930,13 @@ local function setupUI(cfg, hook)
           local owner = usedBy(cfg, "rs", addr, u)
           local label = string.format("%s %s%s", short(addr), online[addr] and "" or "(離線) ",
             owner and ("— 已被 " .. (owner.name or owner.id) .. " 使用") or "")
-          button(3, 6 + (k - 1) * 2, W - 4, 1, label, owner and COL.dim or COL.btn, function()
+          button(3, 6 + (k - 1) * 2, online[addr] and (W - 4) or (W - 16), 1, label, owner and COL.dim or COL.btn, function()
             u.rs, u.rsSide = addr, side
             return "done"
           end)
+          if not online[addr] then
+            button(W - 12, 6 + (k - 1) * 2, 10, 1, "[ 刪除 ]", COL.bad, function() deleteRedstone(addr) end)
+          end
         end
       end
       if #list == 0 then put(3, 6, "(沒有搜尋到任何紅石端口)", COL.bad) end
@@ -920,6 +951,7 @@ local function setupUI(cfg, hook)
         msg({ "自動測試失敗：" .. tostring(why), "請改用手動點選。" })
       end)
       button(19, H - 2, 10, 1, "[ 返回 ]", COL.warn, function() return "back" end)
+      button(31, H - 2, 16, 1, "[ 清除離線 ]", COL.bad, deleteOfflineRedstones)
       pagerButtons(page, pages, function(p) page = p end)
     end)
   end
@@ -986,10 +1018,13 @@ local function setupUI(cfg, hook)
           local owner = usedBy(cfg, "rs", addr, g)
           local label = string.format("%s %s%s", short(addr), online[addr] and "" or "(離線) ",
             owner and ("— 已被 " .. (owner.name or owner.id) .. " 使用") or "")
-          button(3, 11 + (k - 1) * 2, W - 4, 1, label, owner and COL.dim or COL.btn, function()
+          button(3, 11 + (k - 1) * 2, online[addr] and (W - 4) or (W - 16), 1, label, owner and COL.dim or COL.btn, function()
             if testOn then setTest(false) end
             g.rs, g.rsSide = addr, side
           end)
+          if not online[addr] then
+            button(W - 12, 11 + (k - 1) * 2, 10, 1, "[ 刪除 ]", COL.bad, function() deleteRedstone(addr) end)
+          end
         end
       end
       button(3, H - 2, 14, 1, testOn and "[ 關閉輸出 ]" or "[ 開啟輸出 ]", testOn and COL.bad or COL.btn, function()
@@ -1002,6 +1037,7 @@ local function setupUI(cfg, hook)
         g.rs, g.rsSide = nil, nil
       end)
       button(35, H - 2, 10, 1, "[ 返回 ]", COL.warn, function() return "back" end)
+      button(47, H - 2, 16, 1, "[ 清除離線 ]", COL.bad, deleteOfflineRedstones)
       pagerButtons(page, pages, function(p) page = p end)
     end)
     if testOn then setTest(false) end
