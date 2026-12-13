@@ -1284,6 +1284,27 @@ local function app(openSetup)
   end
 
   local lastDiscover, lastStatus = computer.uptime(), computer.uptime()
+
+  -- 效能統計：每輪 (控制 + 畫面) 的實際耗時、近 1 秒的忙碌比例、記憶體
+  local perf = { busy = 0, since = computer.uptime(), last = 0, winMax = 0, max = 0, pct = 0 }
+  local function perfNote(t0)
+    local t1 = computer.uptime()
+    local d = t1 - t0
+    perf.busy, perf.last = perf.busy + d, d
+    perf.winMax, perf.max = math.max(perf.winMax, d), math.max(perf.max, d)
+    if t1 - perf.since >= 1 then
+      perf.pct = perf.busy / (t1 - perf.since) * 100
+      perf.busy, perf.since, perf.winMax = 0, t1, 0
+    end
+  end
+  local function perfText()
+    local okF, free = pcall(computer.freeMemory)
+    local okT, total = pcall(computer.totalMemory)
+    local mem = (okF and okT and type(free) == "number" and type(total) == "number")
+      and string.format("記憶體 %.0f/%.0fK", (total - free) / 1024, total / 1024) or "記憶體 --"
+    return string.format("每輪 %.0fms (最長 %.0fms)  忙碌 %.0f%%  %s", perf.last * 1000, perf.max * 1000, perf.pct, mem)
+  end
+
   -- 控制的一輪：電量 / 各反應爐 / 搜尋新元件。主迴圈與設定介面等待時都會呼叫。回傳下次最晚要處理的時間
   local function tickControl()
     local now = computer.uptime()
@@ -1308,6 +1329,7 @@ local function app(openSetup)
     if now - lastStatus >= 60 then
       lastStatus = now
       for _, R in ipairs(list) do log("%s：%s，熱度 %.1f%%", R.name, R.state or "?", R.heatPct or 0) end
+      log("效能：%s", perfText())
     end
     return soonest
   end
@@ -1345,7 +1367,7 @@ local function app(openSetup)
       if detail then rows[#rows + 1] = string.format("%s|%s|%s", tostring(R.eu), R.info and string.format("%.0f/%.0f", R.info.fuelPct or -1, R.info.maxCool) or "-", R.info and R.info.eta and math.floor(R.info.eta - (computer.uptime() - (R.info.t or 0))) or "-") end
     end
     local sig = table.concat(rows, ";") .. "#" .. #LOGS .. "#" .. #cfg.units .. tostring(detail)
-      .. string.format("|%s|%s|%s|%s", tostring(LSC.has), LSC.pct and string.format("%.1f", LSC.pct) or "-", tostring(LSC.nukeOk), tostring(LSC.gasOn))
+      .. perfText() .. string.format("|%s|%s|%s|%s", tostring(LSC.has), LSC.pct and string.format("%.1f", LSC.pct) or "-", tostring(LSC.nukeOk), tostring(LSC.gasOn))
     if sig == lastSig and not needClear then return end
     lastSig = sig
     buttons = {}
@@ -1356,7 +1378,7 @@ local function app(openSetup)
     end
     gpu.setBackground(COL.head)
     gpu.fill(1, 1, W, 1, " ")
-    gpu.set(2, 1, fit("GTNH 反應爐控制  (啟動程式時預設停止，請按 [ 啟動 ])", W - 2))
+    gpu.set(2, 1, fit("GTNH 反應爐控制  " .. perfText(), W - 2))
     gpu.setBackground(COL.bg)
 
     do
@@ -1431,8 +1453,10 @@ local function app(openSetup)
     log("啟動：%d 座反應爐 (全部停止)，冷卻=%s", #list, COOLANT_NAME)
     if gui and openSetup then enterSetup() end
     while running do
+      local t0 = computer.uptime()
       local soonest = tickControl()
       if gui then draw() end
+      perfNote(t0)
 
       local wait = clamp(soonest - computer.uptime(), 0.1, 1)
       local name, _, a, b = event.pull(wait)         -- Ctrl+Alt+C 會在這裡丟出 interrupted
