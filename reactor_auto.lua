@@ -102,6 +102,7 @@ local function fuelLabel(fuel) return (tostring(fuel):gsub("^gregtech:gt%.rod", 
 
 -- ---------- 小工具 ----------
 local LOGS, GUI = {}, false
+local BUSY = {}   -- 設定介面正在操作的反應爐 (unit 表 -> true)：控制暫時不碰它的紅石與換料
 local LSC = { nukeOk = true, gasOn = false }   -- 電量控制狀態 (pct 為最近讀到的電量 %)
 local function log(fmt, ...)
   local line = string.format("[%7.1f] ", computer.uptime()) .. string.format(fmt, ...)
@@ -412,6 +413,10 @@ local function step(R, now)
     return
   end
 
+  if BUSY[R.u] then                                -- 設定介面正在操作這座爐 (過熱保護仍然有效)
+    R.invNext = math.max(R.invNext, now + 1)
+    return
+  end
   if not R.enabled or not LSC.nukeOk then          -- 預設停止 / 電量足夠時待機：不輸出紅石、不換料
     setOut(R, false)
     R.replacing, R.stopAt, R.blocked = false, nil, nil
@@ -475,7 +480,7 @@ local function buildRuntime(cfg)
         name, short(u.tp), sideName(u.side), table.concat(miss, "、"))
     else
       local R = { u = u, name = name, tp = getProxy(u.tp), ad = getProxy(u.adapter), rs = getProxy(u.rs),
-                  fuel = u.fuel or FUEL_NAME }
+                  fuel = u.fuel or FUEL_NAME, rsAddr = u.rs, rsSideUsed = u.rsSide or DEFAULT_RS_SIDE }
       local rerr
       R.rate, rerr = rateFor(R.fuel)
       if not R.rate then
@@ -684,7 +689,18 @@ end
 local SIDE_LONG = { [0] = "下 (bottom)", "上 (top)", "北 (north)", "南 (south)", "西 (west)", "東 (east)" }
 local SIDE_SHORT = { [0] = "下", "上", "北", "南", "西", "東" }
 
-local function setupUI(cfg)
+-- 操作某座反應爐的設定動作 (配對 / 自動測試 / 預填充) 期間：先關閉它的紅石，並讓控制暫時不碰它
+local function withBusy(u, fn, ...)
+  local pr = getProxy(u.rs)
+  if pr then pcall(pr.setOutput, u.rsSide or DEFAULT_RS_SIDE, 0) end
+  BUSY[u] = true
+  local res = table.pack(pcall(fn, ...))
+  BUSY[u] = nil
+  if not res[1] then error(res[2], 0) end
+  return table.unpack(res, 2, res.n)
+end
+
+local function setupUI(cfg, hook)
   local unicode = require("unicode")
   local gpu = component.gpu
   local mw, mh = gpu.maxResolution()
@@ -733,7 +749,13 @@ local function setupUI(cfg)
   -- 等待觸控並執行被點到的按鈕；回傳該按鈕函式的回傳值 (nil = 繼續停留在此頁)
   local function waitTouch()
     while true do
-      local name, _, x, y = event.pull("touch")
+      local name, _, x, y
+      if hook then
+        name, _, x, y = event.pull(0.5, "touch")      -- 等待時背景控制照常運作
+        pcall(hook)
+      else
+        name, _, x, y = event.pull("touch")
+      end
       if name == "touch" then
         for i = #buttons, 1, -1 do
           local b = buttons[i]
@@ -820,7 +842,7 @@ local function setupUI(cfg)
   end
 
   local function adapterPage(u, name)
-    local addr, why, left = autoPairAdapter(cfg, u)
+    local addr, why, left = withBusy(u, autoPairAdapter, cfg, u)
     if left then
       msg({ "標記用的冷卻單元沒能放回備品箱，", "請手動取出反應爐第 " .. left .. " 格的冷卻單元。" }, "請注意")
     end
@@ -849,12 +871,12 @@ local function setupUI(cfg)
       end
       if #free == 0 then put(3, 6, "(沒有可用的適配器)", COL.bad) end
       button(3, H - 2, 14, 1, "[ 重新比對 ]", COL.btn, function()
-        local a, w, lf = autoPairAdapter(cfg, u)
+        local a, w, lf = withBusy(u, autoPairAdapter, cfg, u)
         if lf then msg({ "請手動取出反應爐第 " .. lf .. " 格的冷卻單元。" }, "請注意") end
         if a then u.adapter = a; msg({ "自動配對成功：適配器 " .. short(a) }); return "done" end
         note = w
       end)
-      button(19, H - 2, 18, 1, "[ 標記物品法 ]", COL.btn, function() return markerFlow(u, free) end)
+      button(19, H - 2, 18, 1, "[ 標記物品法 ]", COL.btn, function() return withBusy(u, markerFlow, u, free) end)
       button(39, H - 2, 10, 1, "[ 返回 ]", COL.warn, function() return "back" end)
       pagerButtons(page, pages, function(p) page = p end)
     end)
@@ -889,7 +911,7 @@ local function setupUI(cfg)
       if #list == 0 then put(3, 6, "(沒有搜尋到任何紅石端口)", COL.bad) end
       button(3, H - 2, 14, 1, "[ 自動測試 ]", COL.btn, function()
         u.rsSide = side
-        local addr, why = autoTestRedstone(cfg, u)
+        local addr, why = withBusy(u, autoTestRedstone, cfg, u)
         if addr then
           u.rs = addr
           msg({ "自動測試成功：紅石端口 " .. short(addr), "輸出面：" .. sideName(side) })
@@ -940,6 +962,7 @@ local function setupUI(cfg)
       local pr = getProxy(g.rs)
       if pr then pcall(pr.setOutput, g.rsSide or side, on and 15 or 0) end
       testOn = on
+      LSC.gasTest = on or nil                        -- 測試期間電量控制不去改燃氣輸出
     end
     loop(function()
       newScreen("燃氣渦輪 / LSC 設定")
@@ -992,6 +1015,7 @@ local function setupUI(cfg)
       local p = getProxy(u.rs)
       if p then pcall(p.setOutput, u.rsSide or DEFAULT_RS_SIDE, on and 15 or 0) end
       testOn = on
+      BUSY[u] = on or nil                            -- 測試期間控制不去改這座爐的紅石
     end
     loop(function()
       local name = unitName(cfg, i)
@@ -1036,7 +1060,7 @@ local function setupUI(cfg)
         if not confirm({ "將依排布補滿這座反應爐的燃料棒與冷卻單元。",
                          "會先把反應爐的紅石輸出關閉。", "備品箱需要足夠的新燃料棒與新冷卻單元。" }, "預填充") then return end
         if testOn then setTest(false) end
-        local ok, info = prefill(u)
+        local ok, info = withBusy(u, prefill, u)
         msg({ (ok and "完成：" or "失敗：") .. info }, "預填充")
       end)
       button(3, H - 2, 12, 1, "[ 返回 ]", COL.warn, function() return "back" end)
@@ -1178,7 +1202,7 @@ local function app(openSetup)
       if prevNuke ~= LSC.nukeOk then log("電量 %.1f%%：核電%s", pct, LSC.nukeOk and "允許運轉" or "暫停 (電量足夠)") end
       if prevGas ~= LSC.gasOn then log("電量 %.1f%%：燃氣渦輪%s", pct, LSC.gasOn and "啟動" or "關閉") end
     end
-    setGas(LSC.gasOn)
+    if not LSC.gasTest then setGas(LSC.gasOn) end
     tapeTick(LSC.gasOn)
   end
 
@@ -1223,20 +1247,57 @@ local function app(openSetup)
     end
   end
 
-  local function enterSetup()
-    stopAll()
-    allOff(list)
-    pcall(setGas, false)
-    pcall(tapeTick, false)
-    local ok, r = pcall(setupUI, cfg)
-    pcall(setGas, false)
-    for _, u in ipairs(cfg.units) do
-      local p = getProxy(u.rs)
-      if p then pcall(p.setOutput, u.rsSide or DEFAULT_RS_SIDE, 0) end
+  local lastDiscover, lastStatus = computer.uptime(), computer.uptime()
+  -- 控制的一輪：電量 / 各反應爐 / 搜尋新元件。主迴圈與設定介面等待時都會呼叫。回傳下次最晚要處理的時間
+  local function tickControl()
+    local now = computer.uptime()
+    local soonest = now + 1
+    pcall(powerTick, now)
+    for _, R in ipairs(list) do
+      local okStep, errStep = pcall(step, R, now)
+      if not okStep then
+        setOut(R, false)
+        R.invNext = now + RETRY_WAIT
+        log("%s：發生錯誤，已關閉紅石：%s", R.name, tostring(errStep))
+      end
+      soonest = math.min(soonest, R.invNext)
     end
+    if now - lastDiscover >= DISCOVER_EVERY then
+      lastDiscover = now
+      if discover(cfg) > 0 then
+        saveCfg(cfg)
+        log("發現新的轉運器 / 紅石端口，已預存；請按 [ 設定 ] 完成設定")
+      end
+    end
+    if now - lastStatus >= 60 then
+      lastStatus = now
+      for _, R in ipairs(list) do log("%s：%s，熱度 %.1f%%", R.name, R.state or "?", R.heatPct or 0) end
+    end
+    return soonest
+  end
+
+  -- 設定介面：控制不停止。離開後依 unit id 還原各反應爐的啟動 / 鎖定狀態
+  local function enterSetup()
+    local keep, old = {}, list
+    for _, R in ipairs(list) do keep[R.u.id] = { enabled = R.enabled, scram = R.scram } end
+    local ok, r = pcall(setupUI, cfg, function() tickControl() end)
+    for k in pairs(BUSY) do BUSY[k] = nil end
+    LSC.gasTest = nil
     if not ok or r ~= "save" then cfg = loadCfg() end
     if not ok and tostring(r):find("interrupted") then running = false end
-    list = buildRuntime(cfg)                        -- 設定後所有反應爐回到「停止」
+    list = buildRuntime(cfg)
+    for _, R in ipairs(list) do
+      local k = keep[R.u.id]
+      if k then R.enabled, R.scram = k.enabled, k.scram end
+    end
+    for _, o in ipairs(old) do                      -- 設定改了紅石端口 / 面的話，舊的輸出要關掉
+      local still = false
+      for _, R in ipairs(list) do
+        if R.u.rs == o.rsAddr and (R.u.rsSide or DEFAULT_RS_SIDE) == o.rsSideUsed then still = true end
+      end
+      if not still then pcall(o.rs.setOutput, o.rsSideUsed, 0) end
+    end
+    setGas(LSC.gasOn)
     needClear, lastSig = true, nil
   end
 
@@ -1333,32 +1394,8 @@ local function app(openSetup)
     allOff(list)
     log("啟動：%d 座反應爐 (全部停止)，冷卻=%s", #list, COOLANT_NAME)
     if gui and openSetup then enterSetup() end
-    local lastDiscover, lastStatus = computer.uptime(), computer.uptime()
     while running do
-      local now = computer.uptime()
-      local soonest = now + 1
-      pcall(powerTick, now)
-      for _, R in ipairs(list) do
-        local okStep, errStep = pcall(step, R, now)
-        if not okStep then
-          setOut(R, false)
-          R.invNext = now + RETRY_WAIT
-          log("%s：發生錯誤，已關閉紅石：%s", R.name, tostring(errStep))
-        end
-        soonest = math.min(soonest, R.invNext)
-      end
-
-      if now - lastDiscover >= DISCOVER_EVERY then
-        lastDiscover = now
-        if discover(cfg) > 0 then
-          saveCfg(cfg)
-          log("發現新的轉運器 / 紅石端口，已預存；請按 [ 設定 ] 完成設定")
-        end
-      end
-      if now - lastStatus >= 60 then
-        lastStatus = now
-        for _, R in ipairs(list) do log("%s：%s，熱度 %.1f%%", R.name, R.state or "?", R.heatPct or 0) end
-      end
+      local soonest = tickControl()
       if gui then draw() end
 
       local wait = clamp(soonest - computer.uptime(), 0.1, 1)
