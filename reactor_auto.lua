@@ -34,9 +34,12 @@ local MIN_WAIT    = 0.3  -- 兩次庫存檢查最短間隔 (秒)
 local RETRY_WAIT  = 10   -- 缺備品 / 回收箱滿 / 讀取失敗時，幾秒後再試
 local FRESH_BELOW = 70   -- 備品箱內冷卻單元 damage 低於此值才算可用
 -- LSC 電量控制 (讀 gt_machine 的 used_capacity，單位 %)
+-- 以下四個是預設值，可在設定 > 燃氣渦輪 > 電量設定 中各自調整 (範圍 50~80%，結束要大於啟動)
 local NUKE_ON_BELOW  = 70    -- 電量低於此值才允許核電 (反應爐) 運轉
+local NUKE_OFF_ABOVE = 80    -- 電量高於此值，核電停止
 local GAS_ON_BELOW   = 60    -- 電量低於此值才啟動燃氣渦輪 (並播放磁帶)
-local LSC_OFF_ABOVE  = 80    -- 電量高於此值，核電與燃氣都停止 (避免來回開關)
+local GAS_OFF_ABOVE  = 80    -- 電量高於此值，燃氣關閉
+local POWER_MIN, POWER_MAX = 50, 80
 local TRACK_NAME     = "INMU KING"   -- 燃氣啟動時播放的磁帶曲目
 local DISCOVER_EVERY = 30  -- 運轉中每幾秒搜尋一次新轉運器 / 紅石端口
 
@@ -154,6 +157,16 @@ local function rateFor(fuel, key)
 end
 
 local function layoutKey(u) return (u and u.layout and LAYOUTS[u.layout]) and u.layout or "std" end
+
+local function powerCfg(cfg)
+  local p = cfg.power or {}
+  local function v(x, d) return math.max(POWER_MIN, math.min(POWER_MAX, tonumber(x) or d)) end
+  local r = { nukeOn = v(p.nukeOn, NUKE_ON_BELOW), nukeOff = v(p.nukeOff, NUKE_OFF_ABOVE),
+              gasOn = v(p.gasOn, GAS_ON_BELOW), gasOff = v(p.gasOff, GAS_OFF_ABOVE) }
+  if r.nukeOff <= r.nukeOn then r.nukeOff = math.min(POWER_MAX, r.nukeOn + 1); r.nukeOn = math.min(r.nukeOn, r.nukeOff - 1) end
+  if r.gasOff <= r.gasOn then r.gasOff = math.min(POWER_MAX, r.gasOn + 1); r.gasOn = math.min(r.gasOn, r.gasOff - 1) end
+  return r
+end
 
 local function fuelLabel(fuel) return (tostring(fuel):gsub("^gregtech:gt%.rod", "")) end
 
@@ -1043,6 +1056,40 @@ local function setupUI(cfg, hook)
     end)
   end
 
+  -- ---------- 電量設定 (啟動 / 結束電量，50~80%) ----------
+  local function powerPage()
+    local function adjust(key, delta)
+      local pw = powerCfg(cfg)
+      local v = clamp(pw[key] + delta, POWER_MIN, POWER_MAX)
+      if key == "nukeOn" then v = math.min(v, pw.nukeOff - 1)
+      elseif key == "nukeOff" then v = math.max(v, pw.nukeOn + 1)
+      elseif key == "gasOn" then v = math.min(v, pw.gasOff - 1)
+      elseif key == "gasOff" then v = math.max(v, pw.gasOn + 1) end
+      pw[key] = v
+      cfg.power = pw
+      saveCfg(cfg)
+    end
+    loop(function()
+      newScreen("電量設定 (LSC)")
+      put(3, 3, "範圍 50~80%。啟動值必須小於結束值；介於兩者之間時維持原狀態。", COL.dim)
+      local pw = powerCfg(cfg)
+      local rows = {
+        { "nukeOn", "核電 啟動電量 (低於此值運轉)" }, { "nukeOff", "核電 結束電量 (高於此值停止)" },
+        { "gasOn", "燃氣 啟動電量 (低於此值啟動)" }, { "gasOff", "燃氣 結束電量 (高於此值關閉)" },
+      }
+      for k, r in ipairs(rows) do
+        local y = 3 + k * 2
+        put(3, y, r[2])
+        button(40, y, 6, 1, "[-5]", COL.btn, function() adjust(r[1], -5) end)
+        button(47, y, 6, 1, "[-1]", COL.btn, function() adjust(r[1], -1) end)
+        put(54, y, string.format("%3d%%", pw[r[1]]), COL.ok)
+        button(60, y, 6, 1, "[+1]", COL.btn, function() adjust(r[1], 1) end)
+        button(67, y, 6, 1, "[+5]", COL.btn, function() adjust(r[1], 5) end)
+      end
+      button(3, H - 2, 12, 1, "[ 返回 ]", COL.warn, function() return "back" end)
+    end)
+  end
+
   -- ---------- 燃氣渦輪 / LSC ----------
   local function gasPage()
     local g = cfg.gas
@@ -1059,8 +1106,10 @@ local function setupUI(cfg, hook)
       local hasLsc = component.isAvailable("gt_machine")
       put(3, 3, hasLsc and "LSC (gt_machine)：已偵測到" or "LSC (gt_machine)：未偵測到，電量控制不會作用",
         hasLsc and COL.ok or COL.bad)
-      put(3, 4, string.format("核電電量 <%d%% 才運轉；燃氣電量 <%d%% 啟動並播放磁帶；>%d%% 全部停止",
-        NUKE_ON_BELOW, GAS_ON_BELOW, LSC_OFF_ABOVE), COL.dim)
+      local pw = powerCfg(cfg)
+      put(3, 4, string.format("核電：<%d%% 運轉、>%d%% 停止    燃氣：<%d%% 啟動並播放磁帶、>%d%% 關閉",
+        pw.nukeOn, pw.nukeOff, pw.gasOn, pw.gasOff), COL.dim)
+      button(W - 18, 6, 16, 1, "[ 電量設定 ]", COL.btn, function() powerPage() end)
       put(3, 6, "燃氣紅石：" .. (g.rs and (short(g.rs) .. " 的 " .. sideName(g.rsSide) .. " 面") or "(未選擇)"))
       put(3, 8, "輸出面：")
       for sd = 0, 5 do
@@ -1208,18 +1257,31 @@ local function setupUI(cfg, hook)
       cfg.statusLog = not logOn
       saveCfg(cfg)
     end)
-    local per, pages = paging(#cfg.units, 4, H - 3, 2)
+    local per, pages = paging(#cfg.units + 1, 4, H - 3, 2)       -- 第 1 項固定是燃氣渦輪 / 電量
     page = clamp(page, 1, pages)
-    if #cfg.units == 0 then put(3, 5, "(尚未搜尋到任何接了六倉反應爐的轉運器，請確認接線後按「重新搜尋」)", COL.bad) end
+    if #cfg.units == 0 then put(3, 5 + 2, "(尚未搜尋到任何接了六倉反應爐的轉運器，請確認接線後按「重新搜尋」)", COL.bad) end
     for k = 1, per do
-      local i = (page - 1) * per + k
-      local u = cfg.units[i]
-      if u then
-        local label = string.format("%s  轉運器%s的%s面  %s", unitName(cfg, i), short(u.tp), sideName(u.side), unitStatus(u))
-        button(3, 4 + (k - 1) * 2, W - 4, 1, label, unitStatus(u) == "已完成" and COL.ok or COL.warn, function()
-          unitPage(i)
+      local idx = (page - 1) * per + k
+      local y = 4 + (k - 1) * 2
+      if idx == 1 then
+        local g = cfg.gas or {}
+        local pw = powerCfg(cfg)
+        local label = string.format("燃氣渦輪 / 電量  %s  核電<%d%% 燃氣<%d%%",
+          g.rs and ("紅石 " .. short(g.rs) .. " 的 " .. sideName(g.rsSide) .. " 面") or "紅石未設定", pw.nukeOn, pw.gasOn)
+        button(3, y, W - 4, 1, label, g.rs and COL.ok or COL.warn, function()
+          gasPage()
           saveCfg(cfg)
         end)
+      else
+        local i = idx - 1
+        local u = cfg.units[i]
+        if u then
+          local label = string.format("%s  轉運器%s的%s面  %s", unitName(cfg, i), short(u.tp), sideName(u.side), unitStatus(u))
+          button(3, y, W - 4, 1, label, unitStatus(u) == "已完成" and COL.ok or COL.warn, function()
+            unitPage(i)
+            saveCfg(cfg)
+          end)
+        end
       end
     end
     button(3, H - 2, 14, 1, "[ 重新搜尋 ]", COL.btn, function()
@@ -1234,7 +1296,6 @@ local function setupUI(cfg, hook)
     button(37, H - 2, 16, 1, "[ 不儲存離開 ]", COL.bad, function()
       if confirm({ "確定要離開嗎？這次的變更不會儲存。" }) then return "quit" end
     end)
-    button(54, H - 2, 11, 1, "[ 燃氣 ]", COL.btn, function() gasPage() end)
     pagerButtons(page, pages, function(p) page = p end)
   end)
 end
@@ -1332,8 +1393,9 @@ local function app(openSetup)
     elseif pct then
       LSC.pct = pct
       local prevNuke, prevGas = LSC.nukeOk, LSC.gasOn
-      if pct < NUKE_ON_BELOW then LSC.nukeOk = true elseif pct > LSC_OFF_ABOVE then LSC.nukeOk = false end
-      if pct < GAS_ON_BELOW then LSC.gasOn = true elseif pct > LSC_OFF_ABOVE then LSC.gasOn = false end
+      local pw = powerCfg(cfg)
+      if pct < pw.nukeOn then LSC.nukeOk = true elseif pct > pw.nukeOff then LSC.nukeOk = false end
+      if pct < pw.gasOn then LSC.gasOn = true elseif pct > pw.gasOff then LSC.gasOn = false end
       if prevNuke ~= LSC.nukeOk then log("電量 %.1f%%：核電%s", pct, LSC.nukeOk and "允許運轉" or "暫停 (電量足夠)") end
       if prevGas ~= LSC.gasOn then log("電量 %.1f%%：燃氣渦輪%s", pct, LSC.gasOn and "啟動" or "關閉") end
     end
