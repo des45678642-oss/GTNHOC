@@ -72,6 +72,17 @@ local SHARE = {
   [3] = 0.8, [6] = 0.5, [9] = 0.5, [10] = 0.7, [15] = 0.7, [22] = 0.9, [26] = 1,
   [29] = 1, [33] = 0.9, [40] = 0.7, [45] = 0.7, [46] = 0.5, [49] = 0.5, [52] = 0.8,
 }
+-- 結構 (排布)：每座反應爐可各自選一種。格號 = (列-1)*9 + 行 (1~54)。
+-- 沒列在結構裡的格子 (例如精簡結構右邊 6 行) 程式完全不碰。
+-- 精簡結構 (只用左邊 3 行)：    C=冷卻單元 F=燃料棒
+--     F F C
+--     C F F
+--     C F F
+--     F F C
+--     F F C
+--     C F F
+local COMPACT_COOL = { 3, 10, 19, 30, 39, 46 }
+local COMPACT_FUEL = { 1, 2, 11, 12, 20, 21, 28, 29, 37, 38, 47, 48 }
 -- =======================================
 
 local SLOTS, GRID_W = 54, 9
@@ -85,19 +96,65 @@ if not FUEL_HEAT[FUEL_NAME] then error("FUEL_NAME 不在 FUEL_HEAT 表內: " .. 
 if not coolantCap then error("COOLANT_NAME 不在 COOLANT_CAP 表內: " .. tostring(COOLANT_NAME)) end
 
 -- 各格冷卻單元升溫速度 (%/秒) = 燃料熱量 / 冷卻單元熱容 * 排布比例 (每座反應爐各自依燃料計算)
+-- 依相鄰關係估算各冷卻單元分到的熱量比例 (校正自標準排布的 SHARE 表)：
+-- 每根燃料棒的熱量平分給它相鄰的冷卻單元，每個鄰居約 1/4 為一份，再無條件進位到 0.1 (偏保守)
+local function deriveShare(coolList, fuelList)
+  local isC, isF = {}, {}
+  for _, sl in ipairs(coolList) do isC[sl] = true end
+  for _, sl in ipairs(fuelList) do isF[sl] = true end
+  local function nbrs(sl)
+    local x, y = (sl - 1) % GRID_W, math.floor((sl - 1) / GRID_W)
+    local out = {}
+    if x > 0 then out[#out + 1] = sl - 1 end
+    if x < GRID_W - 1 then out[#out + 1] = sl + 1 end
+    if y > 0 then out[#out + 1] = sl - GRID_W end
+    if y < 5 then out[#out + 1] = sl + GRID_W end
+    return out
+  end
+  local share = {}
+  for _, c in ipairs(coolList) do
+    local sum = 0
+    for _, f in ipairs(nbrs(c)) do
+      if isF[f] then
+        local n = 0
+        for _, g in ipairs(nbrs(f)) do if isC[g] then n = n + 1 end end
+        sum = sum + 1 / n
+      end
+    end
+    share[c] = math.ceil(sum / 4 * 10 - 1e-9) / 10
+  end
+  return share, isF
+end
+
+local LAYOUTS = {}
+do
+  local stdFuel = {}
+  for sl = 1, SLOTS do if not SHARE[sl] then stdFuel[sl] = true end end
+  LAYOUTS.std = { label = "標準 (14 冷卻 / 40 燃料)", share = SHARE, fuel = stdFuel }
+  local cs, cf = deriveShare(COMPACT_COOL, COMPACT_FUEL)
+  LAYOUTS.compact = { label = "精簡 (6 冷卻 / 12 燃料，只用左 3 行)", share = cs, fuel = cf }
+end
+local LAYOUT_ORDER = { "std", "compact" }
 local RATE_CACHE = {}
-local function rateFor(fuel)
+local function rateFor(fuel, key)
+  key = LAYOUTS[key or "std"] and (key or "std") or "std"
   local heat = FUEL_HEAT[fuel]
   if not heat then return nil, "不認得的燃料：" .. tostring(fuel) end
-  if not RATE_CACHE[fuel] then
-    local rate = {}
-    for slot, share in pairs(SHARE) do rate[slot] = heat / coolantCap * share end
-    RATE_CACHE[fuel] = rate
+  local ck = fuel .. "|" .. key
+  if not RATE_CACHE[ck] then
+    local rate = { fuelSet = LAYOUTS[key].fuel }
+    for slot, share in pairs(LAYOUTS[key].share) do rate[slot] = heat / coolantCap * share end
+    RATE_CACHE[ck] = rate
   end
-  local rate = RATE_CACHE[fuel]
-  if rate[26] > 10 then return nil, "冷卻單元熱容過小，無法承受此燃料" end
+  local rate = RATE_CACHE[ck]
+  for slot in pairs(LAYOUTS[key].share) do
+    if rate[slot] > 10 then return nil, "冷卻單元熱容過小，無法承受此燃料" end
+  end
   return rate
 end
+
+local function layoutKey(u) return (u and u.layout and LAYOUTS[u.layout]) and u.layout or "std" end
+
 local function fuelLabel(fuel) return (tostring(fuel):gsub("^gregtech:gt%.rod", "")) end
 
 -- ---------- 小工具 ----------
@@ -297,6 +354,7 @@ local function analyze(items, fuel, RATE)
         if not info.eta or eta < info.eta then info.eta = eta end
       end
       if v.name == COOLANT_NAME then info.maxCool = math.max(info.maxCool, dmg) end
+    elseif not RATE.fuelSet[i] then                -- 不在這個結構裡的格子：不碰
     elseif v.name ~= fuel then                -- 燃料棒格
       urgent[#urgent + 1] = i
     elseif not info.fuelPct then                   -- 同種燃料燃燒時間相同，只要看其中一根
@@ -482,7 +540,7 @@ local function buildRuntime(cfg)
       local R = { u = u, name = name, tp = getProxy(u.tp), ad = getProxy(u.adapter), rs = getProxy(u.rs),
                   fuel = u.fuel or FUEL_NAME, rsAddr = u.rs, rsSideUsed = u.rsSide or DEFAULT_RS_SIDE }
       local rerr
-      R.rate, rerr = rateFor(R.fuel)
+      R.rate, rerr = rateFor(R.fuel, u.layout)
       if not R.rate then
         log("%s：%s，略過", name, rerr)
       elseif R.tp and R.ad and R.rs then
@@ -593,7 +651,7 @@ local function prefill(u)
   end
   local items = readInventory(tp, u.side, SLOTS)
   local fuel = u.fuel or FUEL_NAME
-  local rate, rerr = rateFor(fuel)
+  local rate, rerr = rateFor(fuel, u.layout)
   if not rate then return false, rerr end
   local urgent = analyze(items, fuel, rate)
   if #urgent == 0 then return true, "排布已經完整，不需要補充" end
@@ -970,7 +1028,7 @@ local function setupUI(cfg, hook)
       for k = 1, per do
         local n = names[(page - 1) * per + k]
         if n then
-          local rate, why = rateFor(n)
+          local rate, why = rateFor(n, u.layout)
           local label = string.format("%s  (發熱 %s)%s", fuelLabel(n), tostring(FUEL_HEAT[n]), rate and "" or "  不可用：冷卻不足")
           button(3, 5 + (k - 1) * 2, W - 4, 1, label,
             (u.fuel or FUEL_NAME) == n and COL.ok or (rate and COL.btn or COL.dim), function()
@@ -1043,6 +1101,41 @@ local function setupUI(cfg, hook)
     if testOn then setTest(false) end
   end
 
+  -- ---------- 選擇結構 ----------
+  local function layoutPage(u, name)
+    loop(function()
+      newScreen("選擇結構 — " .. name)
+      put(3, 3, "每座反應爐可選不同的排布。沒列在結構裡的格子程式不會去動。", COL.dim)
+      local cur = layoutKey(u)
+      for k, key in ipairs(LAYOUT_ORDER) do
+        button(3, 4 + (k - 1) * 2, 50, 1, LAYOUTS[key].label, key == cur and COL.ok or COL.btn, function()
+          local rate, why = rateFor(u.fuel or FUEL_NAME, key)
+          if not rate then msg({ why, "請先改用別種燃料，或選別的結構。" }) return end
+          u.layout = key
+        end)
+      end
+      -- 預覽目前選的結構：C 冷卻單元、F 燃料棒、. 不使用
+      local L = LAYOUTS[cur]
+      put(3, 9, "目前結構預覽 (C=冷卻單元  F=燃料棒  .=不使用)：", COL.dim)
+      for y = 0, 5 do
+        local row = {}
+        for x = 0, GRID_W - 1 do
+          local sl = y * GRID_W + x + 1
+          row[#row + 1] = L.share[sl] and "C" or (L.fuel[sl] and "F" or ".")
+        end
+        put(5, 10 + y, table.concat(row, " "), COL.txt)
+      end
+      local cools = 0
+      for _ in pairs(L.share) do cools = cools + 1 end
+      local fuels = 0
+      for _ in pairs(L.fuel) do fuels = fuels + 1 end
+      put(26, 10, string.format("冷卻單元 %d 格、燃料棒 %d 格", cools, fuels), COL.txt)
+      put(26, 11, "切換後，下次換料時會把放錯的格子換成", COL.dim)
+      put(26, 12, "正確的物品，建議按「預填充」一次補齊。", COL.dim)
+      button(3, H - 2, 12, 1, "[ 返回 ]", COL.warn, function() return "back" end)
+    end)
+  end
+
   -- ---------- 單座反應爐 ----------
   local function unitPage(i)
     local u = cfg.units[i]
@@ -1084,6 +1177,7 @@ local function setupUI(cfg, hook)
         elseif u.output ~= nil then u.supply = u.output end
       end)
       row(19, "燃料：", fuelLabel(u.fuel or FUEL_NAME), "[ 變更 ]", function() fuelPage(u, name) end)
+      row(21, "結構：", LAYOUTS[layoutKey(u)].label, "[ 變更 ]", function() layoutPage(u, name) end)
       put(3, 15, "測試紅石輸出 (確認反應爐有啟動)：", COL.dim)
       button(W - 17, 15, 14, 1, testOn and "[ 關閉輸出 ]" or "[ 開啟輸出 ]", testOn and COL.bad or COL.btn, function()
         if not u.rs then msg({ "請先選擇紅石端口。" }) return end
