@@ -1080,11 +1080,9 @@ local function setupUI(cfg, hook)
       for k, r in ipairs(rows) do
         local y = 3 + k * 2
         put(3, y, r[2])
-        button(40, y, 6, 1, "[-5]", COL.btn, function() adjust(r[1], -5) end)
-        button(47, y, 6, 1, "[-1]", COL.btn, function() adjust(r[1], -1) end)
-        put(54, y, string.format("%3d%%", pw[r[1]]), COL.ok)
-        button(60, y, 6, 1, "[+1]", COL.btn, function() adjust(r[1], 1) end)
-        button(67, y, 6, 1, "[+5]", COL.btn, function() adjust(r[1], 5) end)
+        button(44, y, 6, 1, "[-5]", COL.btn, function() adjust(r[1], -5) end)
+        put(52, y, string.format("%3d%%", pw[r[1]]), COL.ok)
+        button(58, y, 6, 1, "[+5]", COL.btn, function() adjust(r[1], 5) end)
       end
       button(3, H - 2, 12, 1, "[ 返回 ]", COL.warn, function() return "back" end)
     end)
@@ -1338,13 +1336,27 @@ local function app(openSetup)
       if not TP.tracks or TP.label ~= label then
         TP.label, TP.tracks, TP.track, TP.playing = label, loadTracks(tape, label), nil, false
       end
-      if want then
-        if not TP.track then
-          for _, t in ipairs(TP.tracks) do
-            if normName(t.name) == normName(TRACK_NAME) then TP.track = t break end
-          end
-          if not TP.track then return end
+      if not TP.track then
+        for _, t in ipairs(TP.tracks) do
+          if normName(t.name) == normName(TRACK_NAME) then TP.track = t break end
         end
+      end
+      if not want and TP.onceReq then              -- 手動播放一次：播到結尾就停
+        if not TP.track then TP.onceReq = nil return end
+        if not TP.playing then
+          tape.stop()
+          absSeek(tape, TP.track.start)
+          tape.play()
+          TP.playing = true
+        elseif tape.getPosition() >= TP.track.start + TP.track.len - 2048 then
+          tape.stop()
+          TP.playing, TP.onceReq = false, nil
+        end
+        return
+      end
+      if want then
+        TP.onceReq = nil
+        if not TP.track then return end
         if not TP.playing then
           tape.stop()
           absSeek(tape, TP.track.start)
@@ -1358,6 +1370,26 @@ local function app(openSetup)
         TP.playing = false
       end
     end)
+  end
+
+  -- 主畫面「播放」按鈕：播放一次 INMU KING；播放中再按一次停止
+  local function playOnce()
+    if TP.onceReq or (TP.playing and not LSC.gasOn) then
+      TP.onceReq = nil
+      tapeTick(LSC.gasOn)                            -- 沒有燃氣在跑 -> 會停止播放
+      log("已停止播放")
+      return
+    end
+    TP.onceReq = true
+    tapeTick(LSC.gasOn)
+    if not TP.playing and not LSC.gasOn then
+      TP.onceReq = nil
+      log("無法播放：找不到磁帶機 / 磁帶，或磁帶上沒有「%s」", TRACK_NAME)
+    elseif LSC.gasOn then
+      log("燃氣渦輪運轉中，已經在循環播放 %s", TRACK_NAME)
+    else
+      log("播放一次：%s", TRACK_NAME)
+    end
   end
 
   local function readLsc()
@@ -1532,7 +1564,7 @@ local function app(openSetup)
       if detail then rows[#rows + 1] = string.format("%s|%s|%s", tostring(R.eu), R.info and string.format("%.0f/%.0f", R.info.fuelPct or -1, R.info.maxCool) or "-", R.info and R.info.eta and math.floor(R.info.eta - (computer.uptime() - (R.info.t or 0))) or "-") end
     end
     local sig = table.concat(rows, ";") .. "#" .. #LOGS .. "#" .. #cfg.units .. tostring(detail)
-      .. perfText() .. string.format("|%s|%s|%s|%s", tostring(LSC.has), LSC.pct and string.format("%.1f", LSC.pct) or "-", tostring(LSC.nukeOk), tostring(LSC.gasOn))
+      .. perfText() .. tostring(TP.playing) .. string.format("|%s|%s|%s|%s", tostring(LSC.has), LSC.pct and string.format("%.1f", LSC.pct) or "-", tostring(LSC.nukeOk), tostring(LSC.gasOn))
     if sig == lastSig and not needClear then return end
     lastSig = sig
     buttons = {}
@@ -1610,6 +1642,7 @@ local function app(openSetup)
     button(28, H, 12, "[ 解除鎖定 ]", COL.btn, unlock)
     button(41, H, 8, "[ 設定 ]", COL.btn, enterSetup)
     button(50, H, 8, "[ 離開 ]", COL.warn, function() running = false end)
+    button(68, H, 10, TP.playing and "[ 停止播放 ]" or "[ 播放 ]", TP.playing and COL.bad or COL.ok, playOnce)
     button(59, H, 8, detail and "[ 簡易 ]" or "[ 詳細 ]", COL.btn, function() detail = not detail; needClear = true end)
   end
 
