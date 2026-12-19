@@ -370,6 +370,7 @@ local function analyze(items, fuel, RATE)
     elseif not RATE.fuelSet[i] then                -- 不在這個結構裡的格子：不碰
     elseif v.name ~= fuel then                -- 燃料棒格
       urgent[#urgent + 1] = i
+      info.fuelBad = true                          -- 有燃料棒耗盡 / 放錯 = 一個循環結束
     elseif not info.fuelPct then                   -- 同種燃料燃燒時間相同，只要看其中一根
       info.fuelPct = (v.damage or 0) / ((v.maxDamage and v.maxDamage > 0) and v.maxDamage or 100) * 100
     end
@@ -458,6 +459,27 @@ local function readHeat(R)
   return nil
 end
 
+-- 下個循環才切換結構：燃料耗盡、反應爐已停機時，把結構外的格子清到回收箱，改用新結構。
+-- 回傳 true；失敗回傳 false, 原因 (此時舊結構照舊，下次重試)
+local function switchLayout(R, items, newKey)
+  local nr, why = rateFor(R.fuel, newKey)
+  if not nr then return false, "新結構不可用：" .. tostring(why) end
+  for slot = 1, SLOTS do
+    local it = items[slot] or {}
+    if it.name and not nr[slot] and not nr.fuelSet[slot] then
+      if moved(R.tp.transferItem(R.u.side, R.u.output, it.size or 64, slot)) < 1 then
+        return false, "回收箱已滿，無法清出結構外的格子"
+      end
+      items[slot] = {}
+    end
+  end
+  R.rate, R.layoutKey = nr, newKey
+  R.u.activeLayout = newKey
+  R.cfgDirty = true
+  log("%s：新循環開始，結構切換為「%s」", R.name, LAYOUTS[newKey].label)
+  return true
+end
+
 local function step(R, now)
   -- 1. 過熱保護 (每輪都檢查，鎖存)
   local pct = readHeat(R)
@@ -509,7 +531,13 @@ local function step(R, now)
         R.stopAt = now
         R.invNext = now + STOP_WAIT
       elseif now - R.stopAt >= STOP_WAIT then
-        local ok, why = replaceSlots(R, urgent, soon, items)
+        local ok, why = true, nil
+        local newKey = layoutKey(R.u)
+        if info.fuelBad and R.layoutKey ~= newKey then
+          ok, why = switchLayout(R, items, newKey)
+          if ok then urgent, soon = analyze(items, R.fuel, R.rate) end
+        end
+        if ok then ok, why = replaceSlots(R, urgent, soon, items) end
         if ok then
           R.blocked, R.stopAt, R.invNext = nil, nil, now      -- 換完立刻重新檢查
         else
@@ -553,7 +581,9 @@ local function buildRuntime(cfg)
       local R = { u = u, name = name, tp = getProxy(u.tp), ad = getProxy(u.adapter), rs = getProxy(u.rs),
                   fuel = u.fuel or FUEL_NAME, rsAddr = u.rs, rsSideUsed = u.rsSide or DEFAULT_RS_SIDE }
       local rerr
-      R.rate, rerr = rateFor(R.fuel, u.layout)
+      R.layoutKey = u.activeLayout and LAYOUTS[u.activeLayout] and u.activeLayout or layoutKey(u)
+      u.activeLayout = R.layoutKey
+      R.rate, rerr = rateFor(R.fuel, R.layoutKey)
       if not R.rate then
         log("%s：%s，略過", name, rerr)
       elseif R.tp and R.ad and R.rs then
@@ -664,7 +694,8 @@ local function prefill(u)
   end
   local items = readInventory(tp, u.side, SLOTS)
   local fuel = u.fuel or FUEL_NAME
-  local rate, rerr = rateFor(fuel, u.layout)
+  local rate, rerr = rateFor(fuel, layoutKey(u))
+  u.activeLayout = layoutKey(u)                    -- 預填充是依新結構補齊，視為立即切換
   if not rate then return false, rerr end
   local urgent = analyze(items, fuel, rate)
   if #urgent == 0 then return true, "排布已經完整，不需要補充" end
@@ -1153,17 +1184,23 @@ local function setupUI(cfg, hook)
     loop(function()
       newScreen("選擇結構 — " .. name)
       put(3, 3, "每座反應爐可選不同的排布。沒列在結構裡的格子程式不會去動。", COL.dim)
+      if u.activeLayout and u.activeLayout ~= layoutKey(u) then
+        put(3, 8, "目前使用中：" .. LAYOUTS[u.activeLayout].label .. "；將於下個循環 (燃料耗盡換料時) 切換。", COL.warn)
+      else
+        put(3, 8, "目前使用中的結構：" .. LAYOUTS[layoutKey(u)].label, COL.dim)
+      end
       local cur = layoutKey(u)
       for k, key in ipairs(LAYOUT_ORDER) do
         button(3, 4 + (k - 1) * 2, 50, 1, LAYOUTS[key].label, key == cur and COL.ok or COL.btn, function()
           local rate, why = rateFor(u.fuel or FUEL_NAME, key)
           if not rate then msg({ why, "請先改用別種燃料，或選別的結構。" }) return end
+          if not u.activeLayout then u.activeLayout = layoutKey(u) end   -- 記住目前使用中的結構
           u.layout = key
         end)
       end
       -- 預覽目前選的結構：C 冷卻單元、F 燃料棒、. 不使用
       local L = LAYOUTS[cur]
-      put(3, 9, "目前結構預覽 (C=冷卻單元  F=燃料棒  .=不使用)：", COL.dim)
+      put(3, 9, "預覽 (你選的結構) (C=冷卻單元  F=燃料棒  .=不使用)：", COL.dim)
       for y = 0, 5 do
         local row = {}
         for x = 0, GRID_W - 1 do
@@ -1177,8 +1214,8 @@ local function setupUI(cfg, hook)
       local fuels = 0
       for _ in pairs(L.fuel) do fuels = fuels + 1 end
       put(26, 10, string.format("冷卻單元 %d 格、燃料棒 %d 格", cools, fuels), COL.txt)
-      put(26, 11, "切換後，下次換料時會把放錯的格子換成", COL.dim)
-      put(26, 12, "正確的物品，建議按「預填充」一次補齊。", COL.dim)
+      put(26, 11, "選擇後不會立刻更動：這個循環照舊運轉，", COL.dim)
+      put(26, 12, "燃料耗盡停機時才會換成新結構並清出多餘格子。", COL.dim)
       button(3, H - 2, 12, 1, "[ 返回 ]", COL.warn, function() return "back" end)
     end)
   end
@@ -1511,6 +1548,7 @@ local function app(openSetup)
         log("%s：發生錯誤，已關閉紅石：%s", R.name, tostring(errStep))
       end
       soonest = math.min(soonest, R.invNext)
+      if R.cfgDirty then R.cfgDirty = nil; pcall(saveCfg, cfg) end   -- 結構切換後記住「使用中」的結構
     end
     if now - lastDiscover >= DISCOVER_EVERY then
       lastDiscover = now
@@ -1561,7 +1599,7 @@ local function app(openSetup)
     for _, R in ipairs(list) do
       rows[#rows + 1] = string.format("%s|%s|%.1f|%s|%.0f", R.name, R.state or "?", R.heatPct or -1, tostring(R.enabled),
         (R.info and R.info.fuelPct) or -1)
-      if detail then rows[#rows + 1] = string.format("%s|%s|%s", tostring(R.eu), R.info and string.format("%.0f/%.0f", R.info.fuelPct or -1, R.info.maxCool) or "-", R.info and R.info.eta and math.floor(R.info.eta - (computer.uptime() - (R.info.t or 0))) or "-") end
+      if detail then rows[#rows + 1] = string.format("%s|%s|%s", tostring(R.eu), R.info and string.format("%.0f/%.0f", R.info.fuelPct or -1, R.info.maxCool) or "-", R.info and R.info.eta and math.floor(R.info.eta - (computer.uptime() - (R.info.t or 0))) or "-") .. tostring(R.layoutKey ~= layoutKey(R.u)) end
     end
     local sig = table.concat(rows, ";") .. "#" .. #LOGS .. "#" .. #cfg.units .. tostring(detail)
       .. perfText() .. tostring(TP.playing) .. string.format("|%s|%s|%s|%s", tostring(LSC.has), LSC.pct and string.format("%.1f", LSC.pct) or "-", tostring(LSC.nukeOk), tostring(LSC.gasOn))
@@ -1610,7 +1648,8 @@ local function app(openSetup)
           put(5, y + 1, string.format("熱度 %s   輸出 %s EU/t   最熱冷卻 %s   預計換料 %s",
             pct and string.format("%.1f%%", pct) or "--",
             R.eu and string.format("%.0f", R.eu) or "--",
-            info and string.format("%.0f%%", info.maxCool) or "--", fmtEta(eta)), COL.dim, W - 5)
+            info and string.format("%.0f%%", info.maxCool) or "--", fmtEta(eta))
+            .. (R.layoutKey ~= layoutKey(R.u) and "  [結構待切換]" or ""), COL.dim, W - 5)
         else
           put(5, y + 1, "", COL.dim, W - 5)
         end
